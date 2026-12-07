@@ -10,13 +10,14 @@ import (
 var ErrNotFound = errors.New("not found")
 
 type Endpoint struct {
-	ID            string
-	UserID        string
-	URL           string
-	Secret        string
-	Active        bool
-	Subscriptions []string
-	CreatedAt     time.Time
+	ID                    string
+	UserID                string
+	URL                   string
+	Secret                string
+	Active                bool
+	Subscriptions         []string
+	CreatedAt             time.Time
+	LastDeliveryStatus    string // pending|queued|in_flight|succeeded|dead
 }
 
 // CreateEndpoint inserts the endpoint and its subscriptions atomically.
@@ -53,6 +54,7 @@ func (s *Store) CreateEndpoint(ctx context.Context, e *Endpoint) error {
 func (s *Store) ListEndpointsByUser(ctx context.Context, userID string) ([]Endpoint, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT e.id, e.user_id, e.url, e.secret, e.active, e.created_at,
+		       e.last_delivery_status,
 		       COALESCE(
 		         array_agg(es.event_type) FILTER (WHERE es.event_type IS NOT NULL),
 		         '{}'
@@ -71,7 +73,7 @@ func (s *Store) ListEndpointsByUser(ctx context.Context, userID string) ([]Endpo
 	for rows.Next() {
 		var e Endpoint
 		if err := rows.Scan(&e.ID, &e.UserID, &e.URL, &e.Secret,
-			&e.Active, &e.CreatedAt, &e.Subscriptions); err != nil {
+			&e.Active, &e.CreatedAt, &e.LastDeliveryStatus, &e.Subscriptions); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

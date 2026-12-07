@@ -22,6 +22,7 @@ type Store interface {
 	MarkSucceeded(ctx context.Context, id string) error
 	MarkPendingRetry(ctx context.Context, id string, next time.Time) error
 	MarkDead(ctx context.Context, id string) error
+	UpdateEndpointLastDeliveryStatus(ctx context.Context, endpointID, status string) error
 }
 
 type Worker struct {
@@ -140,14 +141,23 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 		if err := w.Store.MarkSucceeded(ctx, job.DeliveryID); err != nil {
 			slog.Error("mark succeeded failed", "delivery_id", job.DeliveryID, "err", err)
 		}
+		if err := w.Store.UpdateEndpointLastDeliveryStatus(ctx, job.EndpointID, "succeeded"); err != nil {
+			slog.Error("update endpoint last delivery status failed", "delivery_id", job.DeliveryID, "err", err)
+		}
 	case ClassPermanent:
 		if err := w.Store.MarkDead(ctx, job.DeliveryID); err != nil {
 			slog.Error("mark dead failed", "delivery_id", job.DeliveryID, "err", err)
+		}
+		if err := w.Store.UpdateEndpointLastDeliveryStatus(ctx, job.EndpointID, "dead"); err != nil {
+			slog.Error("update endpoint last delivery status failed", "delivery_id", job.DeliveryID, "err", err)
 		}
 	case ClassTransient:
 		if attempt >= w.MaxAttempts {
 			if err := w.Store.MarkDead(ctx, job.DeliveryID); err != nil {
 				slog.Error("mark dead (max attempts) failed", "delivery_id", job.DeliveryID, "err", err)
+			}
+			if err := w.Store.UpdateEndpointLastDeliveryStatus(ctx, job.EndpointID, "dead"); err != nil {
+				slog.Error("update endpoint last delivery status failed", "delivery_id", job.DeliveryID, "err", err)
 			}
 		} else {
 			next := time.Now().UTC().Add(Backoff(w.RetryBase, w.RetryCap, attempt))

@@ -121,6 +121,13 @@ func (s *Store) MarkDead(ctx context.Context, deliveryID string) error {
 	return err
 }
 
+// UpdateEndpointLastDeliveryStatus updates the endpoint's last delivery status.
+func (s *Store) UpdateEndpointLastDeliveryStatus(ctx context.Context, endpointID, status string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE endpoints SET last_delivery_status = $2 WHERE id = $1`, endpointID, status)
+	return err
+}
+
 // nullableInt and nullableString build pgtype for optional columns.
 func nullableInt(v int) any {
 	if v == 0 {

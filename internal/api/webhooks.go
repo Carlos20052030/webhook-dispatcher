@@ -105,11 +105,12 @@ func (h *WebhookHandler) List(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(eps))
 	for _, e := range eps {
 		out = append(out, map[string]any{
-			"id":            e.ID,
-			"url":           e.URL,
-			"subscriptions": e.Subscriptions,
-			"active":        e.Active,
-			"created_at":    e.CreatedAt,
+			"id":                    e.ID,
+			"url":                   e.URL,
+			"subscriptions":         e.Subscriptions,
+			"active":                e.Active,
+			"created_at":            e.CreatedAt,
+			"last_delivery_status":  e.LastDeliveryStatus,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
