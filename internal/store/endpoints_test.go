@@ -140,3 +140,35 @@ func TestDeleteEndpoint_HappyPath(t *testing.T) {
 		t.Errorf("subscriptions not cascaded: %d rows", n)
 	}
 }
+
+func TestListEndpointsByUser_NullLastDeliveryStatus(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Create endpoint directly in DB with NULL last_delivery_status
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO endpoints (id, user_id, url, secret, active, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		"33333333-3333-3333-3333-333333333333",
+		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+		"https://example.com/hook-null",
+		"secret123",
+		true,
+		time.Now().UTC())
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	got, err := s.ListEndpointsByUser(ctx, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d endpoints, want 1", len(got))
+	}
+
+	// Verify last_delivery_status is NULL (not Valid)
+	if got[0].LastDeliveryStatus.Valid {
+		t.Errorf("expected NULL last_delivery_status, got %q", got[0].LastDeliveryStatus.String)
+	}
+}

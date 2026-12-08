@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -17,7 +18,7 @@ type Endpoint struct {
 	Active                bool
 	Subscriptions         []string
 	CreatedAt             time.Time
-	LastDeliveryStatus    string // pending|queued|in_flight|succeeded|dead
+	LastDeliveryStatus    sql.NullString // pending|queued|in_flight|succeeded|dead (nullable)
 }
 
 // CreateEndpoint inserts the endpoint and its subscriptions atomically.

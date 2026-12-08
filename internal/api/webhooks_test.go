@@ -3,11 +3,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
 )
@@ -186,5 +188,43 @@ func TestCreateWebhook_StoreError(t *testing.T) {
 	h.Create(rr, req)
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("got %d, want 500", rr.Code)
+	}
+}
+
+func TestListWebhooks_NullLastDeliveryStatus(t *testing.T) {
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{
+				ID:            "11111111-1111-1111-1111-111111111111",
+				UserID:        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+				URL:           "https://example.com/hook",
+				Active:        true,
+				Subscriptions: []string{"bookmark.created"},
+				CreatedAt:     time.Now().UTC(),
+				LastDeliveryStatus: sql.NullString{Valid: false},
+			},
+		},
+	}
+	h := &WebhookHandler{Store: fake}
+
+	req := httptest.NewRequest("GET", "/webhooks", nil)
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	rr := httptest.NewRecorder()
+
+	h.List(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: got %d", rr.Code)
+	}
+	var resp []map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp) != 1 {
+		t.Fatalf("got %d endpoints, want 1", len(resp))
+	}
+	// Verify last_delivery_status is null in JSON
+	if resp[0]["last_delivery_status"] != nil {
+		t.Errorf("expected null last_delivery_status, got %v", resp[0]["last_delivery_status"])
 	}
 }
