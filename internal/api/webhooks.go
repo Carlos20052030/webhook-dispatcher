@@ -8,10 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/Carlos20052030/webhook-dispatcher/internal/idgen"
+	"github.com/Carlos20052030/webhook-dispatcher/internal/ssrf"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
 )
 
@@ -140,20 +140,8 @@ func (h *WebhookHandler) Delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateWebhookURL(raw string) error {
-	if raw == "" {
-		return errors.New("url is required")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New("url is not a valid URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return errors.New("url must use http or https")
-	}
-	if u.Host == "" {
-		return errors.New("url must have a host")
-	}
-	return nil
+	cfg := ssrf.ConfigFromEnv()
+	return ssrf.ValidateURL(raw, cfg)
 }
 
 func newSecret() (string, error) {

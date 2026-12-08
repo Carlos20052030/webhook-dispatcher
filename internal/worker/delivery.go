@@ -8,9 +8,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/Carlos20052030/webhook-dispatcher/internal/ssrf"
 )
 
 // DeliveryPayload is what the worker sends on the wire. It is fully
@@ -57,8 +60,18 @@ func (c Classification) String() string {
 type Client struct {
 	HTTP    *http.Client
 	Timeout time.Duration
+
+	// AllowPrivateIPs allows connections to private/internal IPs.
+	// Should only be enabled for testing.
+	AllowPrivateIPs bool
+
+	// CustomDialer allows injecting a custom dialer for testing.
+	// If nil, a secure dialer with SSRF protection is used.
+	CustomDialer func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// NewClient creates a new Client with SSRF protection enabled.
+// The client blocks redirects and validates all resolved IPs at connection time.
 func NewClient() *Client {
 	return &Client{
 		HTTP: &http.Client{
@@ -66,9 +79,73 @@ func NewClient() *Client {
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
+			Timeout: 10 * time.Second,
 		},
 		Timeout: 10 * time.Second,
 	}
+}
+
+// secureDialer returns a DialContext that resolves DNS at connection time
+// and validates all returned IPs against SSRF protection rules.
+func (c *Client) secureDialer() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// Parse the address to get host and port
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			// addr might not have a port
+			host = addr
+			port = "443" // default HTTPS port
+		}
+
+		// Resolve the host to IPs at connection time (prevents DNS rebinding)
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("dns resolution failed: %w", err)
+		}
+
+		// Validate all resolved IPs
+		for _, ip := range ips {
+			if err := ssrf.ValidateIP(ip, c.AllowPrivateIPs); err != nil {
+				return nil, fmt.Errorf("blocked IP %s: %w", ip.String(), err)
+			}
+		}
+
+		// Try each IP until one connects successfully
+		var lastErr error
+		for _, ip := range ips {
+			dialer := &net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+
+		return nil, fmt.Errorf("all IPs failed: %w", lastErr)
+	}
+}
+
+// getHTTPClient returns an http.Client configured with SSRF protection.
+// If CustomDialer is set (for testing), it uses that instead.
+func (c *Client) getHTTPClient() *http.Client {
+	client := *c.HTTP // copy
+
+	if c.CustomDialer != nil {
+		// Test mode: use custom dialer (e.g., httptest server dialer)
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = c.CustomDialer
+		client.Transport = transport
+		return &client
+	}
+
+	// Production mode: use secure dialer with SSRF protection
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = c.secureDialer()
+	client.Transport = transport
+	return &client
 }
 
 // Send performs one POST with signature. Network errors are returned
@@ -89,7 +166,8 @@ func (c *Client) Send(ctx context.Context, p DeliveryPayload) DeliveryResult {
 	req.Header.Set("User-Agent", "webhook-dispatcher/1.0")
 
 	start := time.Now()
-	resp, err := c.HTTP.Do(req)
+	client := c.getHTTPClient()
+	resp, err := client.Do(req)
 	elapsed := time.Since(start)
 	if err != nil {
 		return DeliveryResult{Duration: elapsed, Err: err}

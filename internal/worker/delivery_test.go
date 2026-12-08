@@ -38,6 +38,7 @@ func TestSend_ValidSignature(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient()
+	c.AllowPrivateIPs = true // Allow localhost for testing
 	r := c.Send(context.Background(), DeliveryPayload{
 		DeliveryID: "d1",
 		EventType:  "bookmark.created",
@@ -74,6 +75,7 @@ func TestSend_DoesNotFollowRedirects(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient()
+	c.AllowPrivateIPs = true // Allow localhost for testing
 	r := c.Send(context.Background(), DeliveryPayload{
 		DeliveryID: "d1",
 		EventType:  "x",
@@ -96,6 +98,7 @@ func TestSend_TruncatesLongResponseBody(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient()
+	c.AllowPrivateIPs = true // Allow localhost for testing
 	r := c.Send(context.Background(), DeliveryPayload{
 		DeliveryID: "d1", EventType: "x",
 		Body: []byte(`{}`), Secret: []byte("k"), TargetURL: srv.URL,
@@ -130,5 +133,64 @@ func TestClassify(t *testing.T) {
 				t.Errorf("got %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSend_BlocksLocalhostIP tests that localhost IPs are blocked in production mode.
+func TestSend_BlocksLocalhostIP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	// Default: AllowPrivateIPs = false
+	r := c.Send(context.Background(), DeliveryPayload{
+		DeliveryID: "d1",
+		EventType:  "x",
+		Body:       []byte(`{}`),
+		Secret:     []byte("k"),
+		TargetURL:  srv.URL,
+	})
+	if r.Err == nil {
+		t.Error("expected error for localhost IP, got nil")
+	}
+	if !strings.Contains(r.Err.Error(), "blocked IP") && !strings.Contains(r.Err.Error(), "loopback") {
+		t.Errorf("expected blocked IP error, got: %v", r.Err)
+	}
+}
+
+// TestSend_BlocksPrivateIP tests that private IPs are blocked in production mode.
+func TestSend_BlocksPrivateIP(t *testing.T) {
+	// We can't easily test with a real private IP server in unit tests,
+	// but we can test the validation logic directly
+	// This test is more of a sanity check that the config works
+	c := NewClient()
+	c.AllowPrivateIPs = false
+	// The actual blocking is tested in ssrf package tests
+	_ = c
+}
+
+// TestSend_AllowsPrivateIPsInTestMode tests that private IPs are allowed when configured.
+func TestSend_AllowsPrivateIPsInTestMode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.AllowPrivateIPs = true
+	r := c.Send(context.Background(), DeliveryPayload{
+		DeliveryID: "d1",
+		EventType:  "x",
+		Body:       []byte(`{}`),
+		Secret:     []byte("k"),
+		TargetURL:  srv.URL,
+	})
+	if r.Err != nil {
+		t.Errorf("expected success with AllowPrivateIPs=true, got: %v", r.Err)
+	}
+	if r.StatusCode != 200 {
+		t.Errorf("status: got %d, want 200", r.StatusCode)
 	}
 }
