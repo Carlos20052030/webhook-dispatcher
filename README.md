@@ -16,12 +16,17 @@ This project solves that. It acts as a middleman between your application (like 
 - **Fault Tolerance:** A background reclaimer uses `XAUTOCLAIM` to recover messages from crashed workers.
 - **Security:** HMAC-SHA256 signatures (`X-Webhook-Signature`) to verify payload authenticity.
 - **Audit Log:** Persistent PostgreSQL log of every attempt (status code, duration, error).
+- **SSRF Protection:** DNS validation and IP blocking at registration and delivery time to prevent request forgery.
+- **Redirect Blocking:** HTTP client never follows redirects; 3xx responses are treated as permanent failures.
+- **Multi-Tenant Isolation:** Endpoints and deliveries are scoped per-user; `DELETE /webhooks/{id}` returns 404 for another user's endpoint.
+- **DNS Check on Dial:** All outbound connections resolve DNS at connection time and validate resolved IPs against blocked ranges (loopback, private, link-local, documentation, TEST-NET, CGNAT).
+- **`POST /webhooks/{id}/test`:** Endpoint to send a test event to a registered webhook endpoint for validation.
 
 ## Architecture
 
 The system follows a Fire-and-Forget ingestion pattern. The API receives an event, saves it to PostgreSQL (source of truth), and a background scheduler pushes it to a Redis Stream. Workers consume the stream, execute the HTTP POST with HMAC signing, and handle retries.
 
-*(Note: The Dispatcher shares the PostgreSQL container with the Bookmarks API, utilizing a separate logical database named `webhook_dispatcher`).*
+The service shares the PostgreSQL container with the Bookmarks API, utilizing a separate logical database named `webhook_dispatcher`. It runs on the shared `bookmarks-api_default` Docker network and binds to `127.0.0.1:8082` on the host — not exposed to the public internet. All external traffic must route through the Nuntix Reverse Proxy.
 
 ```text
 [Client API] -> (Fire and Forget) -> [Shared Postgres]
@@ -35,9 +40,9 @@ The system follows a Fire-and-Forget ingestion pattern. The API receives an even
 ## Stack
 
 - **Language:** Go 1.27 (no frameworks, standard library `net/http`)
-- **Database:** PostgreSQL 17 (shared container with Bookmarks API)
+- **Database:** PostgreSQL 17 (shared container with Bookmarks API, logical database `webhook_dispatcher`)
 - **Transport:** Redis 7 (AOF enabled, consumer groups)
-- **Deployment:** Docker & Docker Compose (connected to the `bookmarks-api_default` network)
+- **Deployment:** Docker & Docker Compose (connected to the `bookmarks-api_default` network, ports mapped to `127.0.0.1` only)
 
 ## Local Development
 

@@ -17,33 +17,32 @@ Postgres is the source of truth. Redis Streams is transport only.
                  +------------------+
    Bookmarks --->| POST /events     |
    API           | (ingest token)   |
-                 +--------+---------+
-                          | tx: seen_events + deliveries(pending)
-                          v
-                 +------------------+
-                 | Shared Postgres  |
-                 | (webhook_dispatcher DB)
-                 | seen_events      |
-                 | deliveries       |<--+
-                 | delivery_attempts|   |
-                 | endpoints        |   |
-                 +--------+---------+   |
-                          ^             |
-                          | UPDATE      | UPDATE
-                          |             |
+   +--------+---------+
+            | tx: seen_events + deliveries(pending)
+            v
+   +------------------+
+   | Shared Postgres  |
+   | (webhook_dispatcher DB)
+   | seen_events      |
+   | deliveries       |<--+
+   | delivery_attempts|   |
+   | endpoints        |   |
+   +--------+---------+   |
+            ^             |
+            | UPDATE      | UPDATE
+            |             |
    +----------+    +------+------+   +--+-----------+
    |Scheduler |--->| Redis       |-->| Worker       |
    | (5s tick)|    | Stream      |   | (consumer)   |
    |          |    | deliveries  |   |              |
    +----------+    +-------------+   +------+-------+
-                          ^                 |
-                          | XAUTOCLAIM      | HTTP POST
-                          |                 | + HMAC
-                   +------+------+          v
-                   | Reclaimer   |   +-------------+
-                   | (30s tick)  |   | Webhook     |
-                   +-------------+   | target      |
-                                     +-------------+
+            ^                 |
+            | XAUTOCLAIM      | HTTP POST
+     +------+------+          v
+     | Reclaimer   |   +-------------+
+     | (30s tick)  |   | Webhook     |
+     +-------------+   | target      |
+                     +-------------+
 ```
 
 ## Delivery state machine
@@ -128,6 +127,11 @@ Consumer tolerance window: ±300 seconds.
     - 4xx (except 408, 429) → dead immediately
     - 3xx → permanent (worker never follows redirects)
 
+**Redirect blocking:** The HTTP client `CheckRedirect` is set to return
+`http.ErrUseLastResponse`, so 3xx responses are never followed and are
+classified as permanent failures (ClassPermanent). This prevents SSRF
+via redirect attacks.
+
 ## Component reference
 
 | Component | Package | Tick | Notes |
@@ -167,10 +171,44 @@ Full schema is in `migrations/001_init.sql`. Key points:
 | Duplicate ingestion | `seen_events` conflict | 200 duplicate, no new deliveries |
 | Scheduler fails post-XADD | `UPDATE` after `XADD` throws | Row stays pending, next tick re-XADDs; worker accepts `pending|queued` |
 
+## SSRF Protection
+
+The service implements defense-in-depth SSRF protection at two layers:
+
+**Registration-time validation** (`internal/ssrf/validation.go`):
+
+- Scheme validation: Only `https://` is allowed by default; `http://` is only allowed when `WEBHOOK_ALLOW_HTTP=true` (for dev/test).
+- Hostname blocking: Blocks `localhost`, `*.local`, `*.internal`, `metadata`, `metadata.google.internal`, and `169.254.169.254` (AWS metadata service).
+- IP resolution and blocking: At registration time, the hostname is resolved and all resolved IPs are checked against blocked ranges:
+  - Loopback: `127.0.0.0/8`, `::1`
+  - Unspecified: `0.0.0.0`, `::`
+  - Link-local: `169.254.0.0/16` (IPv4), `fe80::/10` (IPv6)
+  - Private ranges (RFC 1918): `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+  - ULA IPv6: `fc00::/7`
+  - CGNAT: `100.64.0.0/10`
+  - TEST-NET: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`
+  - Documentation IPv6: `2001:db8::/32`
+  - Benchmarking: `192.0.0.0/24`, `198.18.0.0/15`
+
+**Delivery-time validation** (`internal/worker/delivery.go`):
+
+- The HTTP client uses a `secureDialer()` that resolves DNS at connection time
+  via `net.DefaultResolver.LookupIP()` and validates **all** resolved IPs against
+  the same blocked ranges via `ssrf.ValidateIP()`.
+- This prevents DNS rebinding attacks where a URL resolves to a safe IP at
+  registration time but resolves to a private/IP at delivery time.
+- The dialer tries each IP in sequence until a connection is established, validating
+  each IP before connecting.
+
+**Redirect blocking:** The HTTP client `CheckRedirect` is set to return
+`http.ErrUseLastResponse`, so 3xx responses are never followed. This prevents
+SSRF via redirect chains that could target internal services.
+
 ## Nuntix Ecosystem Integration (V1.1)
 
 - **Shared Database:** The Dispatcher shares the Postgres container (`bookmarks-api-db-1`) with the Bookmarks API, using a dedicated logical database named `webhook_dispatcher`. This reduces memory footprint and simplifies backups.
 - **Network:** The Dispatcher runs on the `bookmarks-api_default` Docker network. The Redis container is on the same network.
+- **Port Binding:** The service binds to `127.0.0.1:8082` on the host. It is not exposed directly to the public internet; all external traffic must route through the Nuntix Reverse Proxy.
 - **Ingestion:** The Bookmarks API sends events to `http://webhook-dispatcher-dispatcher-1:8080/events` using the `INGEST_TOKEN`.
 - **Frontend:** The Nuntix UI (React) manages webhooks via the Proxy, which routes `/deliveries` and `/webhooks` requests to this service.
-```
+- **Multi-Tenant Isolation:** Endpoints and deliveries are scoped per-user via `user_id`. The `DELETE /webhooks/{id}` endpoint returns 404 if the endpoint does not belong to the authenticated user, preventing cross-user endpoint deletion.
