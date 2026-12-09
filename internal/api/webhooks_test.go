@@ -228,3 +228,116 @@ func TestListWebhooks_NullLastDeliveryStatus(t *testing.T) {
 		t.Errorf("expected null last_delivery_status, got %v", resp[0]["last_delivery_status"])
 	}
 }
+
+func TestWebhookTest_HappyPath(t *testing.T) {
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{ID: "11111111-1111-1111-1111-111111111111", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://example.com/hook"},
+		},
+	}
+	h := &WebhookHandler{Store: fake}
+
+	req := httptest.NewRequest("POST", "/webhooks/11111111-1111-1111-1111-111111111111/test", nil)
+	req.SetPathValue("id", "11111111-1111-1111-1111-111111111111")
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	rr := httptest.NewRecorder()
+
+	h.Test(rr, req)
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status: got %d, want 202. body: %s", rr.Code, rr.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["status"] != "queued" {
+		t.Errorf("status: got %v, want queued", resp["status"])
+	}
+	if resp["message"] != "Test event sent" {
+		t.Errorf("message: got %v, want 'Test event sent'", resp["message"])
+	}
+	if resp["delivery_id"] == "" || resp["delivery_id"] == nil {
+		t.Errorf("delivery_id must be present")
+	}
+}
+
+func TestWebhookTest_NotFoundForOtherUser(t *testing.T) {
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{ID: "11111111-1111-1111-1111-111111111111", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://example.com/hook"},
+		},
+	}
+	h := &WebhookHandler{Store: fake}
+
+	req := httptest.NewRequest("POST", "/webhooks/11111111-1111-1111-1111-111111111111/test", nil)
+	req.SetPathValue("id", "11111111-1111-1111-1111-111111111111")
+	req = withUser(req, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+	rr := httptest.NewRecorder()
+
+	h.Test(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("got %d, want 404", rr.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != "not found" {
+		t.Errorf("error: got %v, want 'not found'", resp["error"])
+	}
+}
+
+func TestWebhookTest_NotFoundForNonexistent(t *testing.T) {
+	fake := &FakeEndpointStore{}
+	h := &WebhookHandler{Store: fake}
+
+	req := httptest.NewRequest("POST", "/webhooks/33333333-3333-3333-3333-333333333333/test", nil)
+	req.SetPathValue("id", "33333333-3333-3333-3333-333333333333")
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	rr := httptest.NewRecorder()
+
+	h.Test(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("got %d, want 404", rr.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != "not found" {
+		t.Errorf("error: got %v, want 'not found'", resp["error"])
+	}
+}
+
+func TestWebhookTest_StoreErrorOnGetEndpoint(t *testing.T) {
+	// ForceErr makes GetEndpointByID fail, which returns 404
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{ID: "11111111-1111-1111-1111-111111111111", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://example.com/hook"},
+		},
+		ForceErr: errors.New("boom"),
+	}
+	h := &WebhookHandler{Store: fake}
+
+	req := httptest.NewRequest("POST", "/webhooks/11111111-1111-1111-1111-111111111111/test", nil)
+	req.SetPathValue("id", "11111111-1111-1111-1111-111111111111")
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	rr := httptest.NewRecorder()
+
+	h.Test(rr, req)
+
+	// GetEndpointByID fails -> 404 (not found)
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("got %d, want 404", rr.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != "not found" {
+		t.Errorf("error: got %v, want 'not found'", resp["error"])
+	}
+}

@@ -22,6 +22,8 @@ type EndpointStore interface {
 	CreateEndpoint(ctx context.Context, e *store.Endpoint) error
 	ListEndpointsByUser(ctx context.Context, userID string) ([]store.Endpoint, error)
 	DeleteEndpoint(ctx context.Context, userID, id string) error
+	GetEndpointByID(ctx context.Context, userID, id string) (*store.Endpoint, error)
+	CreateTestDelivery(ctx context.Context, userID, endpointID, eventType string, payload []byte) (string, error)
 }
 
 // WebhookHandler serves /webhooks routes. Requires RequireJWT upstream.
@@ -137,6 +139,50 @@ func (h *WebhookHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func (h *WebhookHandler) Test(w http.ResponseWriter, r *http.Request) {
+	userID, ok := UserID(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	id := r.PathValue("id")
+
+	// Verify the endpoint exists and belongs to the user
+	_, err := h.Store.GetEndpointByID(r.Context(), userID, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	// Create test event payload
+	testPayload := map[string]any{
+		"message":   "This is a test event from webhook-dispatcher",
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+	}
+	payloadBytes, err := json.Marshal(testPayload)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	// Create test delivery directly for this endpoint (bypassing subscriptions)
+	deliveryID, err := h.Store.CreateTestDelivery(r.Context(), userID, id, "webhook.test", payloadBytes)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":       "queued",
+		"message":      "Test event sent",
+		"delivery_id":  deliveryID,
+	})
 }
 
 func validateWebhookURL(raw string) error {

@@ -160,6 +160,8 @@ func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *confi
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(wh.List)))
 	mux.Handle("DELETE /webhooks/{id}",
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(wh.Delete)))
+	mux.Handle("POST /webhooks/{id}/test",
+		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(wh.Test)))
 	mux.Handle("GET /deliveries",
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.List)))
 

@@ -56,3 +56,32 @@ func (f *FakeEndpointStore) DeleteEndpoint(_ context.Context, userID, id string)
 	}
 	return store.ErrNotFound
 }
+
+func (f *FakeEndpointStore) GetEndpointByID(_ context.Context, userID, id string) (*store.Endpoint, error) {
+	if f.ForceErr != nil {
+		return nil, f.ForceErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.endpoints {
+		if e.ID == id && e.UserID == userID {
+			return &e, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (f *FakeEndpointStore) CreateTestDelivery(_ context.Context, userID, endpointID, eventType string, payload []byte) (string, error) {
+	if f.ForceErr != nil {
+		return "", f.ForceErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.endpoints {
+		if e.ID == endpointID && e.UserID == userID {
+			// Return a fake delivery ID
+			return "test-delivery-" + endpointID, nil
+		}
+	}
+	return "", store.ErrNotFound
+}
