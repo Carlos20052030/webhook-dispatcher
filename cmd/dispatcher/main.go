@@ -150,6 +150,7 @@ func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *confi
 	wh := &api.WebhookHandler{Store: s}
 	ev := &api.EventHandler{Store: s}
 	dh := &api.DeliveryHandler{Store: s}
+	ih := &api.InternalWebhookHandler{EndpointCounter: s}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz(pool, rdb))
@@ -167,6 +168,9 @@ func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *confi
 
 	mux.Handle("POST /events",
 		api.RequireIngestToken(cfg.IngestToken)(http.HandlerFunc(ev.Ingest)))
+
+	mux.Handle("GET /internal/users/{userID}/webhooks/count",
+		api.RequireIngestToken(cfg.IngestToken)(http.HandlerFunc(ih.Count)))
 
 	// Wrap with CORS middleware
 	return corsMiddleware(mux, cfg.AllowedOrigins)

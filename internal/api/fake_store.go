@@ -85,3 +85,18 @@ func (f *FakeEndpointStore) CreateTestDelivery(_ context.Context, userID, endpoi
 	}
 	return "", store.ErrNotFound
 }
+
+func (f *FakeEndpointStore) CountEndpointsByUser(_ context.Context, userID string) (int, error) {
+	if f.ForceErr != nil {
+		return 0, f.ForceErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, e := range f.endpoints {
+		if e.UserID == userID {
+			count++
+		}
+	}
+	return count, nil
+}

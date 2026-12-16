@@ -84,6 +84,16 @@ func (s *Store) ListEndpointsByUser(ctx context.Context, userID string) ([]Endpo
 	return out, rows.Err()
 }
 
+// CountEndpointsByUser returns the number of endpoints owned by userID.
+func (s *Store) CountEndpointsByUser(ctx context.Context, userID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM endpoints WHERE user_id = $1`, userID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count endpoints: %w", err)
+	}
+	return n, nil
+}
+
 // DeleteEndpoint scopes the DELETE to userID. ErrNotFound is returned when
 // the row is missing OR owned by another user, so the handler can 404 both
 // without leaking ownership.
