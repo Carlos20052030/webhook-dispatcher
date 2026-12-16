@@ -341,3 +341,103 @@ func TestWebhookTest_StoreErrorOnGetEndpoint(t *testing.T) {
 		t.Errorf("error: got %v, want 'not found'", resp["error"])
 	}
 }
+
+// TestCreateWebhook_Allowed_ProPlan verifies that a user on the pro plan
+// can create webhooks up to the pro quota (50).
+func TestCreateWebhook_Allowed_ProPlan(t *testing.T) {
+	fake := &FakeEndpointStore{}
+	h := &WebhookHandler{Store: fake}
+
+	// Pro plan allows 50 webhooks; create one within the limit
+	body := []byte(`{"url":"https://example.com/hook","subscriptions":["bookmark.created"]}`)
+	req := httptest.NewRequest("POST", "/webhooks", bytes.NewReader(body))
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	req.Header.Set("X-User-Plan", "pro")
+	rr := httptest.NewRecorder()
+
+	h.Create(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status: got %d, want 201. body: %s", rr.Code, rr.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["secret"] == "" || resp["secret"] == nil {
+		t.Errorf("secret must be returned on create")
+	}
+	if len(fake.endpoints) != 1 {
+		t.Errorf("store got %d rows, want 1", len(fake.endpoints))
+	}
+}
+
+// TestCreateWebhook_Blocked_FreePlanLimit verifies that a user on the free plan
+// cannot create more than 3 webhooks.
+func TestCreateWebhook_Blocked_FreePlanLimit(t *testing.T) {
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{ID: "1", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://a"},
+			{ID: "2", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://b"},
+			{ID: "3", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://c"},
+		},
+	}
+	h := &WebhookHandler{Store: fake}
+
+	// Free plan allows max 3 webhooks; user already has 3, should be blocked
+	body := []byte(`{"url":"https://example.com/hook","subscriptions":["bookmark.created"]}`)
+	req := httptest.NewRequest("POST", "/webhooks", bytes.NewReader(body))
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	req.Header.Set("X-User-Plan", "free")
+	rr := httptest.NewRecorder()
+
+	h.Create(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("status: got %d, want 403. body: %s", rr.Code, rr.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp["error"] != "webhook limit reached for plan" {
+		t.Errorf("error: got %v, want 'webhook limit reached for plan', got %v", resp["error"], resp["error"])
+	}
+	// Endpoint should not be created
+	if len(fake.endpoints) != 3 {
+		t.Errorf("store should still have 3 endpoints, got %d", len(fake.endpoints))
+	}
+}
+
+// TestCreateWebhook_Allowed_ProPlanBeyondFree verifies that a user on the pro plan
+// can create webhooks beyond the free plan limit of 3.
+func TestCreateWebhook_Allowed_ProPlanBeyondFree(t *testing.T) {
+	fake := &FakeEndpointStore{
+		endpoints: []store.Endpoint{
+			{ID: "1", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://a"},
+			{ID: "2", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://b"},
+			{ID: "3", UserID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", URL: "https://c"},
+		},
+	}
+	h := &WebhookHandler{Store: fake}
+
+	// Pro plan allows 50 webhooks; user has 3, should be allowed to create a 4th
+	body := []byte(`{"url":"https://example.com/hook","subscriptions":["bookmark.created"]}`)
+	req := httptest.NewRequest("POST", "/webhooks", bytes.NewReader(body))
+	req = withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	req.Header.Set("X-User-Plan", "pro")
+	rr := httptest.NewRecorder()
+
+	h.Create(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status: got %d, want 201. body: %s", rr.Code, rr.Body)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(fake.endpoints) != 4 {
+		t.Errorf("store got %d rows, want 4", len(fake.endpoints))
+	}
+}

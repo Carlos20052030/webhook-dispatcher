@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Carlos20052030/webhook-dispatcher/internal/billing/domain"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/idgen"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/ssrf"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
@@ -21,6 +22,7 @@ import (
 type EndpointStore interface {
 	CreateEndpoint(ctx context.Context, e *store.Endpoint) error
 	ListEndpointsByUser(ctx context.Context, userID string) ([]store.Endpoint, error)
+	CountEndpointsByUser(ctx context.Context, userID string) (int, error)
 	DeleteEndpoint(ctx context.Context, userID, id string) error
 	GetEndpointByID(ctx context.Context, userID, id string) (*store.Endpoint, error)
 	CreateTestDelivery(ctx context.Context, userID, endpointID, eventType string, payload []byte) (string, error)
@@ -35,6 +37,23 @@ func (h *WebhookHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID, ok := UserID(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	// Read plan from X-User-Plan header, default to "free" if absent/invalid
+	planHeader := r.Header.Get("X-User-Plan")
+	plan := domain.ParsePlanOrDefault(planHeader)
+
+	// Count current endpoints for this user
+	count, err := h.Store.CountEndpointsByUser(r.Context(), userID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	// Check if user can create another webhook under their plan's quota
+	if !domain.CanCreateWebhook(domain.QuotasFor(plan), count) {
+		writeError(w, http.StatusForbidden, "webhook limit reached for plan")
 		return
 	}
 
