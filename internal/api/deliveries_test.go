@@ -36,7 +36,7 @@ func deliveryRequest(t *testing.T, rawQuery string) *http.Request {
 
 func TestListDeliveries_HappyPath(t *testing.T) {
 	now := time.Now().UTC()
-	fake := &fakeDeliveryReader{
+	fake := &fakeDeliveryStorer{
 		rows: []store.Delivery{
 			{ID: "c1", EventID: "e1", EndpointID: "ep1", EventType: "bookmark.created",
 				Status: "succeeded", Attempts: 1, CreatedAt: now, UpdatedAt: now},
@@ -67,7 +67,7 @@ func TestListDeliveries_HappyPath(t *testing.T) {
 }
 
 func TestListDeliveries_RejectsBadStatus(t *testing.T) {
-	h := &DeliveryHandler{Store: &fakeDeliveryReader{}}
+	h := &DeliveryHandler{Store: &fakeDeliveryStorer{}}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t, "status=exploded"))
 	if rr.Code != http.StatusBadRequest {
@@ -76,7 +76,7 @@ func TestListDeliveries_RejectsBadStatus(t *testing.T) {
 }
 
 func TestListDeliveries_RejectsBadLimit(t *testing.T) {
-	h := &DeliveryHandler{Store: &fakeDeliveryReader{}}
+	h := &DeliveryHandler{Store: &fakeDeliveryStorer{}}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t, "limit=0"))
 	if rr.Code != http.StatusBadRequest {
@@ -85,7 +85,7 @@ func TestListDeliveries_RejectsBadLimit(t *testing.T) {
 }
 
 func TestListDeliveries_RejectsBadFrom(t *testing.T) {
-	h := &DeliveryHandler{Store: &fakeDeliveryReader{}}
+	h := &DeliveryHandler{Store: &fakeDeliveryStorer{}}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t, "from=nao-e-data"))
 	if rr.Code != http.StatusBadRequest {
@@ -94,7 +94,7 @@ func TestListDeliveries_RejectsBadFrom(t *testing.T) {
 }
 
 func TestListDeliveries_PassesFiltersThrough(t *testing.T) {
-	fake := &fakeDeliveryReader{}
+	fake := &fakeDeliveryStorer{}
 	h := &DeliveryHandler{Store: fake}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t,
@@ -111,7 +111,7 @@ func TestListDeliveries_PassesFiltersThrough(t *testing.T) {
 }
 
 func TestListDeliveries_StoreError(t *testing.T) {
-	fake := &fakeDeliveryReader{err: errors.New("boom")}
+	fake := &fakeDeliveryStorer{err: errors.New("boom")}
 	h := &DeliveryHandler{Store: fake}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t, ""))
@@ -121,7 +121,7 @@ func TestListDeliveries_StoreError(t *testing.T) {
 }
 
 func TestListDeliveries_EmptyResult(t *testing.T) {
-	fake := &fakeDeliveryReader{rows: nil}
+	fake := &fakeDeliveryStorer{rows: nil}
 	h := &DeliveryHandler{Store: fake}
 	rr := httptest.NewRecorder()
 	h.List(rr, deliveryRequest(t, ""))
@@ -139,7 +139,7 @@ func TestListDeliveries_EmptyResult(t *testing.T) {
 }
 
 func TestListDeliveries_UnauthorizedWithoutJWT(t *testing.T) {
-	fake := &fakeDeliveryReader{}
+	fake := &fakeDeliveryStorer{}
 	h := &DeliveryHandler{Store: fake}
 	rr := httptest.NewRecorder()
 	// Request without going through RequireJWT middleware (no UserID in context)
@@ -155,5 +155,376 @@ func TestListDeliveries_UnauthorizedWithoutJWT(t *testing.T) {
 	}
 	if body["error"] != "unauthorized" {
 		t.Errorf("error message: got %q, want 'unauthorized'", body["error"])
+	}
+}
+
+type fakeDeliveryStorer struct {
+	rows      []store.Delivery
+	lastF     store.DeliveryFilter
+	lastUID   string
+	err       error
+	deliv     store.Delivery
+	ownerUID  string
+	resendErr error
+}
+
+func (f *fakeDeliveryStorer) ListDeliveries(_ context.Context, userID string, filter store.DeliveryFilter) ([]store.Delivery, error) {
+	f.lastF = filter
+	f.lastUID = userID
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.rows, nil
+}
+
+func (f *fakeDeliveryStorer) ResetForResend(_ context.Context, userID, _ string) (*store.Delivery, error) {
+	f.lastUID = userID
+	if f.resendErr != nil {
+		return nil, f.resendErr
+	}
+	if f.ownerUID != "" && userID != f.ownerUID {
+		return nil, store.ErrNotFound
+	}
+	d := f.deliv
+	d.Status = "pending"
+	return &d, nil
+}
+
+func deliveryResendRequest(t *testing.T, deliveryID string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/deliveries/"+deliveryID+"/resend", nil)
+	req.SetPathValue("id", deliveryID)
+	return withUser(req, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+}
+
+func TestResend_DeadDelivery(t *testing.T) {
+	now := time.Now().UTC()
+	deadDel := store.Delivery{
+		ID:         "d1",
+		EventID:    "e1",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "dead",
+		Attempts:   3,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{deadDel},
+		deliv:     deadDel,
+		resendErr: nil,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d1"))
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status: got %d, body: %s", rr.Code, rr.Body)
+	}
+	var body struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Attempts int    `json:"attempts"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ID != "d1" {
+		t.Errorf("id: got %q, want d1", body.ID)
+	}
+	if body.Status != "pending" {
+		t.Errorf("status: got %q, want pending", body.Status)
+	}
+	if body.Attempts != 3 {
+		t.Errorf("attempts: got %d, want 3", body.Attempts)
+	}
+}
+
+func TestResend_SucceededDelivery(t *testing.T) {
+	now := time.Now().UTC()
+	sucDel := store.Delivery{
+		ID:         "d2",
+		EventID:    "e2",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "succeeded",
+		Attempts:   5,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{sucDel},
+		deliv:     sucDel,
+		resendErr: nil,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d2"))
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status: got %d, body: %s", rr.Code, rr.Body)
+	}
+	var body struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Attempts int    `json:"attempts"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ID != "d2" {
+		t.Errorf("id: got %q, want d2", body.ID)
+	}
+	if body.Status != "pending" {
+		t.Errorf("status: got %q, want pending", body.Status)
+	}
+	if body.Attempts != 5 {
+		t.Errorf("attempts: got %d, want 5", body.Attempts)
+	}
+}
+
+func TestResend_InProgressDelivery_409(t *testing.T) {
+	now := time.Now().UTC()
+	pendingDel := store.Delivery{
+		ID:         "d3",
+		EventID:    "e3",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "pending",
+		Attempts:   1,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{pendingDel},
+		deliv:     pendingDel,
+		resendErr: store.ErrConflict,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d3"))
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status: got %d, want 409", rr.Code)
+	}
+}
+
+func TestResend_QueuedDelivery_409(t *testing.T) {
+	now := time.Now().UTC()
+	queuedDel := store.Delivery{
+		ID:         "d4",
+		EventID:    "e4",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "queued",
+		Attempts:   0,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{queuedDel},
+		deliv:     queuedDel,
+		resendErr: store.ErrConflict,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d4"))
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status: got %d, want 409", rr.Code)
+	}
+}
+
+func TestResend_InFlightDelivery_409(t *testing.T) {
+	now := time.Now().UTC()
+	inFlightDel := store.Delivery{
+		ID:         "d5",
+		EventID:    "e5",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "in_flight",
+		Attempts:   2,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{inFlightDel},
+		deliv:     inFlightDel,
+		resendErr: store.ErrConflict,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d5"))
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status: got %d, want 409", rr.Code)
+	}
+}
+
+func TestResend_NotFound_404(t *testing.T) {
+	fake := &fakeDeliveryStorer{
+		rows:      nil,
+		resendErr: store.ErrNotFound,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: &fakePublisher{}}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "nonexistent"))
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("status: got %d, want 404", rr.Code)
+	}
+}
+
+func TestResend_DifferentUser_404(t *testing.T) {
+	now := time.Now().UTC()
+	ownDel := store.Delivery{
+		ID:         "d6",
+		EventID:    "e6",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "dead",
+		Attempts:   1,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	publisher := &fakePublisherWithPublish{}
+	fake := &fakeDeliveryStorer{
+		rows:     []store.Delivery{ownDel},
+		deliv:    ownDel,
+		ownerUID: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: publisher}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d6"))
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("status: got %d, want 404", rr.Code)
+	}
+	if publisher.published {
+		t.Error("expected Publish NOT to be called for another user's delivery")
+	}
+}
+
+type fakePublisher struct{}
+
+func (f *fakePublisher) Publish(ctx context.Context, stream, deliveryID string) error {
+	return nil
+}
+
+func TestResend_DeadDelivery_PublishCalled(t *testing.T) {
+	now := time.Now().UTC()
+	deadDel := store.Delivery{
+		ID:         "d1",
+		EventID:    "e1",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "dead",
+		Attempts:   3,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	fakePublisher := &fakePublisherWithPublish{}
+
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{deadDel},
+		deliv:     deadDel,
+		resendErr: nil,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: fakePublisher}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d1"))
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status: got %d, body: %s", rr.Code, rr.Body)
+	}
+	if !fakePublisher.published {
+		t.Fatal("expected Publish to be called, but it was not")
+	}
+}
+
+type fakePublisherWithPublish struct {
+	published bool
+}
+
+func (f *fakePublisherWithPublish) Publish(ctx context.Context, stream, deliveryID string) error {
+	f.published = true
+	return nil
+}
+
+func TestResend_DeadDelivery_ValidatePublishCalled(t *testing.T) {
+	now := time.Now().UTC()
+	deadDel := store.Delivery{
+		ID:         "d1",
+		EventID:    "e1",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "dead",
+		Attempts:   3,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	publisher := &fakePublisherWithPublish{}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{deadDel},
+		deliv:     deadDel,
+		resendErr: nil,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: publisher}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d1"))
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status: got %d, want 202 (body: %s)", rr.Code, rr.Body)
+	}
+	if !publisher.published {
+		t.Error("expected Publish to be called but it wasn't")
+	}
+}
+
+func TestResend_InProgress_DoNotPublish(t *testing.T) {
+	now := time.Now().UTC()
+	pendingDel := store.Delivery{
+		ID:         "d3",
+		EventID:    "e3",
+		EndpointID: "ep1",
+		EventType:  "bookmark.created",
+		Status:     "pending",
+		Attempts:   1,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	publisher := &fakePublisherWithPublish{}
+	fake := &fakeDeliveryStorer{
+		rows:      []store.Delivery{pendingDel},
+		deliv:     pendingDel,
+		resendErr: store.ErrConflict,
+	}
+	h := &DeliveryHandler{Store: fake, Publisher: publisher}
+	rr := httptest.NewRecorder()
+	h.Resend(rr, deliveryResendRequest(t, "d3"))
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status: got %d, want 409 (body: %s)", rr.Code, rr.Body)
+	}
+	if publisher.published {
+		t.Error("expected Publish NOT to be called for in-progress delivery")
+	}
+}
+
+func TestResend_Unauthorized_401(t *testing.T) {
+	publisher := &fakePublisherWithPublish{}
+	fake := &fakeDeliveryStorer{}
+	h := &DeliveryHandler{Store: fake, Publisher: publisher}
+
+	req := httptest.NewRequest("POST", "/deliveries/d1/resend", nil)
+	req.SetPathValue("id", "d1")
+	rr := httptest.NewRecorder()
+	h.Resend(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status: got %d, want 401", rr.Code)
+	}
+	if publisher.published {
+		t.Error("expected Publish NOT to be called for unauthorized request")
 	}
 }

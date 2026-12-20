@@ -149,7 +149,7 @@ func run() error {
 func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *config.Config) http.Handler {
 	wh := &api.WebhookHandler{Store: s}
 	ev := &api.EventHandler{Store: s}
-	dh := &api.DeliveryHandler{Store: s}
+	dh := &api.DeliveryHandler{Store: s, Publisher: queue.New(rdb)}
 	ih := &api.InternalWebhookHandler{EndpointCounter: s}
 
 	mux := http.NewServeMux()
@@ -165,6 +165,8 @@ func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *confi
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(wh.Test)))
 	mux.Handle("GET /deliveries",
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.List)))
+	mux.Handle("POST /deliveries/{id}/resend",
+		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.Resend)))
 
 	mux.Handle("POST /events",
 		api.RequireIngestToken(cfg.IngestToken)(http.HandlerFunc(ev.Ingest)))

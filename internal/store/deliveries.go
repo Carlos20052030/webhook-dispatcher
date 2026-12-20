@@ -121,11 +121,68 @@ func (s *Store) MarkDead(ctx context.Context, deliveryID string) error {
 	return err
 }
 
+// ResetForResend atomically resets a delivery to 'pending' status if its
+// current status is 'dead' or 'succeeded'. Returns ErrNotFound when the
+// delivery does not exist or does not belong to the user, and ErrConflict
+// when the status is pending/queued/in_flight (i.e. cannot be reset).
+func (s *Store) ResetForResend(ctx context.Context, userID, deliveryID string) (*Delivery, error) {
+	// Attempt to atomically reset the delivery to 'pending' if its status is 'dead' or 'succeeded'
+	var d Delivery
+	err := s.pool.QueryRow(ctx, `
+		UPDATE deliveries
+		   SET status = 'pending',
+			   next_attempt_at = now(),
+			   updated_at = now()
+		 WHERE id = $1
+		   AND user_id = $2
+		   AND status IN ('dead', 'succeeded')
+		RETURNING id, event_id, endpoint_id, event_type, status, attempts, next_attempt_at, created_at, updated_at`,
+		deliveryID, userID).
+		Scan(&d.ID, &d.EventID, &d.EndpointID, &d.EventType, &d.Status,
+			&d.Attempts, &d.NextAttemptAt, &d.CreatedAt, &d.UpdatedAt)
+	if err == nil {
+		// Row was updated successfully (status was 'dead' or 'succeeded')
+		return &d, nil
+	}
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The UPDATE affected 0 rows. Check if the delivery exists and belongs to the user.
+		var exists bool
+		err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM deliveries WHERE id = $1 AND user_id = $2)`, deliveryID, userID).Scan(&exists)
+		if err != nil {
+			return nil, fmt.Errorf("check delivery existence: %w", err)
+		}
+		if exists {
+			// Delivery exists but status is not 'dead' or 'succeeded' (i.e. pending, queued, in_flight)
+			return nil, ErrConflict
+		}
+		// Delivery does not exist
+		return nil, ErrNotFound
+	}
+
+	// Some other error occurred
+	return nil, fmt.Errorf("reset for resend: %w", err)
+}
+
 // UpdateEndpointLastDeliveryStatus updates the endpoint's last delivery status.
 func (s *Store) UpdateEndpointLastDeliveryStatus(ctx context.Context, endpointID, status string) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE endpoints SET last_delivery_status = $2 WHERE id = $1`, endpointID, status)
 	return err
+}
+
+// Delivery is one row of the audit log. Payload and secret are omitted
+// on purpose — this is read-only metadata.
+type Delivery struct {
+	ID            string
+	EventID       string
+	EndpointID    string
+	EventType     string
+	Status        string
+	Attempts      int
+	NextAttemptAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // nullableInt and nullableString build pgtype for optional columns.
@@ -154,19 +211,9 @@ type DeliveryFilter struct {
 	Limit      int    // 0 → 50, capped at 200
 }
 
-// Delivery is one row of the audit log. Payload and secret are omitted
-// on purpose — this is read-only metadata.
-type Delivery struct {
-	ID            string
-	EventID       string
-	EndpointID    string
-	EventType     string
-	Status        string
-	Attempts      int
-	NextAttemptAt *time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-}
+// ErrConflict is returned when the delivery is in a terminal or in-progress state
+// and cannot be reset for resend.
+var ErrConflict = errors.New("delivery in progress or terminal state")
 
 // ListDeliveries returns a page of the user's deliveries, newest first.
 // Cursor pagination on UUIDv7 keeps the ordering stable and time-ordered.

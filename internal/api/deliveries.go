@@ -3,10 +3,13 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/Carlos20052030/webhook-dispatcher/internal/queue"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
 )
 
@@ -15,8 +18,20 @@ type DeliveryReader interface {
 	ListDeliveries(ctx context.Context, userID string, f store.DeliveryFilter) ([]store.Delivery, error)
 }
 
+// DeliveryPublisher publishes a delivery to a Redis stream.
+type DeliveryPublisher interface {
+	Publish(ctx context.Context, stream, deliveryID string) error
+}
+
+// DeliveryStorer extends DeliveryReader with methods for individual delivery operations.
+type DeliveryStorer interface {
+	DeliveryReader
+	ResetForResend(ctx context.Context, userID, deliveryID string) (*store.Delivery, error)
+}
+
 type DeliveryHandler struct {
-	Store DeliveryReader
+	Store     DeliveryStorer
+	Publisher DeliveryPublisher
 }
 
 // List serves GET /deliveries. Requires RequireJWT upstream.
@@ -61,6 +76,54 @@ func (h *DeliveryHandler) List(w http.ResponseWriter, r *http.Request) {
 		resp["next_cursor"] = rows[len(rows)-1].ID
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *DeliveryHandler) Resend(w http.ResponseWriter, r *http.Request) {
+	userID, ok := UserID(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	deliveryID := r.PathValue("id")
+	if deliveryID == "" {
+		writeError(w, http.StatusBadRequest, "delivery id is required")
+		return
+	}
+
+	d, err := h.Store.ResetForResend(r.Context(), userID, deliveryID)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "delivery not found")
+		case errors.Is(err, store.ErrConflict):
+			writeError(w, http.StatusConflict, "delivery cannot be reset for resend")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal error")
+		}
+		return
+	}
+
+	// Publish to Redis stream for the worker to pick up
+	if err := h.Publish(r.Context(), queue.DefaultStream, d.ID); err != nil {
+		slog.Error("failed to publish delivery for resend", "delivery_id", d.ID, "err", err)
+		// Still return 202 since the delivery was reset; the publish failure
+		// is a best-effort notification to the worker.
+	}
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"id":       d.ID,
+		"status":   d.Status,
+		"attempts": d.Attempts,
+	})
+}
+
+// Publish publishes a delivery to the configured Redis stream.
+func (h *DeliveryHandler) Publish(ctx context.Context, stream, deliveryID string) error {
+	if h.Publisher == nil {
+		return fmt.Errorf("publisher not configured")
+	}
+	return h.Publisher.Publish(ctx, stream, deliveryID)
 }
 
 func parseDeliveryFilter(r *http.Request) (store.DeliveryFilter, error) {
