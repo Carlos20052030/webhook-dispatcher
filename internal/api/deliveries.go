@@ -91,6 +91,11 @@ func (h *DeliveryHandler) Resend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !isValidUUID(deliveryID) {
+		writeError(w, http.StatusBadRequest, "invalid delivery id")
+		return
+	}
+
 	d, err := h.Store.ResetForResend(r.Context(), userID, deliveryID)
 	if err != nil {
 		switch {
@@ -171,6 +176,26 @@ func validStatus(s string) bool {
 		return true
 	}
 	return false
+}
+
+// isValidUUID checks for canonical 36-char UUID format (8-4-4-4-12)
+// with hyphens at positions 8, 13, 18, 23 and ASCII hex digits elsewhere.
+func isValidUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i, c := range s {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func deliveryJSON(d store.Delivery) map[string]any {
