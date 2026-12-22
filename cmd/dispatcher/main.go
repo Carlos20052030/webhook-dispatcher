@@ -167,6 +167,8 @@ func newRouter(s *store.Store, pool *pgxpool.Pool, rdb *redis.Client, cfg *confi
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.List)))
 	mux.Handle("POST /deliveries/{id}/resend",
 		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.Resend)))
+	mux.Handle("GET /deliveries/{id}/attempts",
+		api.RequireJWT(cfg.JWTSecret)(http.HandlerFunc(dh.Attempts)))
 
 	mux.Handle("POST /events",
 		api.RequireIngestToken(cfg.IngestToken)(http.HandlerFunc(ev.Ingest)))

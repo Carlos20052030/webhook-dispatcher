@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,13 +144,16 @@ func TestListDeliveries_UnauthorizedWithoutJWT(t *testing.T) {
 }
 
 type fakeDeliveryStorer struct {
-	rows      []store.Delivery
-	lastF     store.DeliveryFilter
-	lastUID   string
-	err       error
-	deliv     store.Delivery
-	ownerUID  string
-	resendErr error
+	rows        []store.Delivery
+	lastF       store.DeliveryFilter
+	lastUID     string
+	err         error
+	deliv       store.Delivery
+	ownerUID    string
+	resendErr   error
+	attempts    []store.DeliveryAttempt
+	attemptsErr error
+	lastDelivID string
 }
 
 func (f *fakeDeliveryStorer) ListDeliveries(_ context.Context, userID string, filter store.DeliveryFilter) ([]store.Delivery, error) {
@@ -499,5 +503,254 @@ func TestResend_InvalidUUID_400(t *testing.T) {
 	}
 	if publisher.published {
 		t.Error("expected Publish NOT to be called for invalid UUID")
+	}
+}
+
+func (f *fakeDeliveryStorer) ListDeliveryAttempts(_ context.Context, userID, deliveryID string) ([]store.DeliveryAttempt, error) {
+	f.lastUID = userID
+	f.lastDelivID = deliveryID
+	if f.attemptsErr != nil {
+		return nil, f.attemptsErr
+	}
+	if f.ownerUID != "" && userID != f.ownerUID {
+		return nil, store.ErrNotFound
+	}
+	return f.attempts, nil
+}
+
+func deliveryAttemptsRequest(t *testing.T, deliveryID string) *http.Request {
+	t.Helper()
+	req := deliveryResendRequest(t, deliveryID)
+	req.Method = http.MethodGet
+	req.URL.Path = "/deliveries/" + deliveryID + "/attempts"
+	req.RequestURI = req.URL.Path
+	return req
+}
+
+func TestAttempts_OK_200(t *testing.T) {
+	status200 := 200
+	msg := "temporary failure"
+	now := time.Now().UTC().Truncate(time.Second)
+	const deliveryID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+	fake := &fakeDeliveryStorer{
+		attempts: []store.DeliveryAttempt{
+			{
+				ID:            2,
+				DeliveryID:    deliveryID,
+				AttemptNumber: 2,
+				StartedAt:     now.Add(-100 * time.Millisecond),
+				FinishedAt:    now,
+				StatusCode:    &status200,
+				DurationMs:    100,
+			},
+			{
+				ID:            1,
+				DeliveryID:    deliveryID,
+				AttemptNumber: 1,
+				StartedAt:     now.Add(-2 * time.Second),
+				FinishedAt:    now.Add(-1 * time.Second),
+				Error:         &msg,
+				DurationMs:    1000,
+			},
+		},
+	}
+	h := &DeliveryHandler{Store: fake}
+
+	req := deliveryAttemptsRequest(t, deliveryID)
+	uid, ok := UserID(req.Context())
+	if !ok {
+		t.Fatal("expected user id in request context")
+	}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: got %d, want 200 (body: %s)", rr.Code, rr.Body.String())
+	}
+	if fake.lastUID != uid {
+		t.Errorf("lastUID: got %q, want %q", fake.lastUID, uid)
+	}
+	if fake.lastDelivID != deliveryID {
+		t.Errorf("lastDelivID: got %q, want %q", fake.lastDelivID, deliveryID)
+	}
+
+	var resp struct {
+		Attempts []map[string]any `json:"attempts"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Attempts) != 2 {
+		t.Fatalf("len(attempts): got %d, want 2", len(resp.Attempts))
+	}
+	if resp.Attempts[0]["status_code"] != float64(200) {
+		t.Errorf("attempt 0 status_code: got %v, want 200", resp.Attempts[0]["status_code"])
+	}
+	if _, exists := resp.Attempts[0]["error"]; exists {
+		t.Errorf("attempt 0 should omit null error, got %v", resp.Attempts[0]["error"])
+	}
+	if _, exists := resp.Attempts[1]["status_code"]; exists {
+		t.Errorf("attempt 1 should omit null status_code, got %v", resp.Attempts[1]["status_code"])
+	}
+	if resp.Attempts[1]["error"] != "temporary failure" {
+		t.Errorf("attempt 1 error: got %v, want 'temporary failure'", resp.Attempts[1]["error"])
+	}
+}
+
+func TestAttempts_EmptySlice_200(t *testing.T) {
+	fake := &fakeDeliveryStorer{attempts: nil}
+	h := &DeliveryHandler{Store: fake}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, deliveryAttemptsRequest(t, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status: got %d, want 200", rr.Code)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if string(raw["attempts"]) != "[]" {
+		t.Fatalf("attempts JSON: got %s, want []", string(raw["attempts"]))
+	}
+}
+
+func TestAttempts_SanitizesInternalErrors_200(t *testing.T) {
+	longMsg := strings.Repeat("á", 350)
+	wantLong := strings.Repeat("á", 300)
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"blocked IP 10.0.0.1: private address", "destination IP blocked by security policy"},
+		{`Post "https://example.com": blocked IP 169.254.169.254: link-local address`, "destination IP blocked by security policy"},
+		{"dns resolution failed: lookup foo on 127.0.0.11:53: no such host", "dns resolution failed"},
+		{`Post "https://example.com": dns resolution failed: lookup foo on 127.0.0.11:53: no such host`, "dns resolution failed"},
+		{`Post "https://example.com": context deadline exceeded`, "request timed out"},
+		{`Post "https://example.com": dial tcp 10.0.0.5:443: connect: connection refused`, "connection failed"},
+		{"custom transport error", "custom transport error"},
+		{longMsg, wantLong},
+	}
+	now := time.Now().UTC()
+	for i, tc := range cases {
+		msg := tc.raw
+		fake := &fakeDeliveryStorer{
+			attempts: []store.DeliveryAttempt{{
+				ID:            int64(i + 1),
+				DeliveryID:    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+				AttemptNumber: 1,
+				StartedAt:     now,
+				FinishedAt:    now,
+				Error:         &msg,
+				DurationMs:    10,
+			}},
+		}
+		h := &DeliveryHandler{Store: fake}
+		rr := httptest.NewRecorder()
+		h.Attempts(rr, deliveryAttemptsRequest(t, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("case %d: got %d, want 200", i, rr.Code)
+		}
+		var resp struct {
+			Attempts []struct {
+				Error string `json:"error"`
+			} `json:"attempts"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("case %d decode: %v", i, err)
+		}
+		if resp.Attempts[0].Error != tc.want {
+			t.Errorf("case %d: got %q, want %q", i, resp.Attempts[0].Error, tc.want)
+		}
+	}
+}
+
+func TestAttempts_NotFound_404(t *testing.T) {
+	fake := &fakeDeliveryStorer{attemptsErr: store.ErrNotFound}
+	h := &DeliveryHandler{Store: fake}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, deliveryAttemptsRequest(t, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("status: got %d, want 404", rr.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body["error"] != "delivery not found" {
+		t.Errorf("error: got %q, want 'delivery not found'", body["error"])
+	}
+}
+
+func TestAttempts_WrongOwner_404(t *testing.T) {
+	req := deliveryAttemptsRequest(t, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	uid, ok := UserID(req.Context())
+	if !ok {
+		t.Fatal("expected user id in request context")
+	}
+	fake := &fakeDeliveryStorer{ownerUID: uid + "-other"}
+	h := &DeliveryHandler{Store: fake}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("status: got %d, want 404", rr.Code)
+	}
+}
+
+func TestAttempts_InvalidUUID_400(t *testing.T) {
+	fake := &fakeDeliveryStorer{}
+	h := &DeliveryHandler{Store: fake}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, deliveryAttemptsRequest(t, "not-a-uuid"))
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status: got %d, want 400", rr.Code)
+	}
+	if fake.lastUID != "" {
+		t.Errorf("expected store not to be called, got lastUID=%q", fake.lastUID)
+	}
+}
+
+func TestAttempts_Unauthorized_401(t *testing.T) {
+	fake := &fakeDeliveryStorer{}
+	h := &DeliveryHandler{Store: fake}
+
+	req := httptest.NewRequest("GET", "/deliveries/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/attempts", nil)
+	req.SetPathValue("id", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status: got %d, want 401", rr.Code)
+	}
+	if fake.lastUID != "" {
+		t.Errorf("expected store not to be called, got lastUID=%q", fake.lastUID)
+	}
+}
+
+func TestAttempts_InternalError_500(t *testing.T) {
+	fake := &fakeDeliveryStorer{attemptsErr: errors.New("db down")}
+	h := &DeliveryHandler{Store: fake}
+
+	rr := httptest.NewRecorder()
+	h.Attempts(rr, deliveryAttemptsRequest(t, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status: got %d, want 500", rr.Code)
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body["error"] != "internal error" {
+		t.Errorf("error: got %q, want 'internal error'", body["error"])
 	}
 }

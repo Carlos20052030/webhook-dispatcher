@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Carlos20052030/webhook-dispatcher/internal/queue"
@@ -27,6 +28,7 @@ type DeliveryPublisher interface {
 type DeliveryStorer interface {
 	DeliveryReader
 	ResetForResend(ctx context.Context, userID, deliveryID string) (*store.Delivery, error)
+	ListDeliveryAttempts(ctx context.Context, userID, deliveryID string) ([]store.DeliveryAttempt, error)
 }
 
 type DeliveryHandler struct {
@@ -213,4 +215,78 @@ func deliveryJSON(d store.Delivery) map[string]any {
 		m["next_attempt_at"] = *d.NextAttemptAt
 	}
 	return m
+}
+
+const maxAttemptErrorLen = 300
+
+// Attempts serves GET /deliveries/{id}/attempts. Requires RequireJWT upstream.
+func (h *DeliveryHandler) Attempts(w http.ResponseWriter, r *http.Request) {
+	userID, ok := UserID(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	deliveryID := r.PathValue("id")
+	if deliveryID == "" {
+		writeError(w, http.StatusBadRequest, "delivery id is required")
+		return
+	}
+	if !isValidUUID(deliveryID) {
+		writeError(w, http.StatusBadRequest, "invalid delivery id")
+		return
+	}
+
+	rows, err := h.Store.ListDeliveryAttempts(r.Context(), userID, deliveryID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "delivery not found")
+			return
+		}
+		slog.Error("failed to list delivery attempts", "delivery_id", deliveryID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
+	out := make([]map[string]any, 0, len(rows))
+	for _, a := range rows {
+		out = append(out, deliveryAttemptJSON(a))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"attempts": out})
+}
+
+func deliveryAttemptJSON(a store.DeliveryAttempt) map[string]any {
+	m := map[string]any{
+		"id":             a.ID,
+		"delivery_id":    a.DeliveryID,
+		"attempt_number": a.AttemptNumber,
+		"started_at":     a.StartedAt,
+		"finished_at":    a.FinishedAt,
+		"duration_ms":    a.DurationMs,
+	}
+	if a.StatusCode != nil {
+		m["status_code"] = *a.StatusCode
+	}
+	if a.Error != nil && *a.Error != "" {
+		m["error"] = sanitizeAttemptError(*a.Error)
+	}
+	return m
+}
+
+func sanitizeAttemptError(msg string) string {
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "blocked ip "):
+		return "destination IP blocked by security policy"
+	case strings.Contains(lower, "dns resolution failed:"):
+		return "dns resolution failed"
+	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "timeout"):
+		return "request timed out"
+	case strings.Contains(lower, "dial tcp ") || strings.Contains(lower, "dial udp "):
+		return "connection failed"
+	}
+	if r := []rune(msg); len(r) > maxAttemptErrorLen {
+		return string(r[:maxAttemptErrorLen])
+	}
+	return msg
 }
