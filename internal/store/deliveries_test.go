@@ -244,3 +244,68 @@ func TestListDeliveries_LimitCapped(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestListDeliveryAttempts_OrderIsolationAndEmpty(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	other := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	const deliveryID = "cccccccc-4444-4444-4444-444444444444"
+
+	seedDelivery(t, s, user, "aaaaaaaa-0000-0000-0000-000000000044", deliveryID)
+
+	got, err := s.ListDeliveryAttempts(ctx, user, deliveryID)
+	if err != nil {
+		t.Fatalf("empty list: %v", err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("empty list: got %#v, want empty non-nil slice", got)
+	}
+
+	if _, err := s.ListDeliveryAttempts(ctx, other, deliveryID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user (empty): got %v, want ErrNotFound", err)
+	}
+	if _, err := s.ListDeliveryAttempts(ctx, user, "99999999-9999-9999-9999-999999999999"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing delivery: got %v, want ErrNotFound", err)
+	}
+
+	now := time.Now().UTC()
+	if err := s.RecordAttempt(ctx, Attempt{
+		DeliveryID:    deliveryID,
+		AttemptNumber: 1,
+		StartedAt:     now.Add(-5 * time.Second),
+		FinishedAt:    now,
+		Err:           "dial timeout",
+		DurationMs:    5000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordAttempt(ctx, Attempt{
+		DeliveryID:    deliveryID,
+		AttemptNumber: 2,
+		StartedAt:     now.Add(-120 * time.Millisecond),
+		FinishedAt:    now,
+		StatusCode:    200,
+		DurationMs:    120,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = s.ListDeliveryAttempts(ctx, user, deliveryID)
+	if err != nil {
+		t.Fatalf("populated list: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len: got %d, want 2", len(got))
+	}
+	if got[0].AttemptNumber != 2 || got[0].StatusCode == nil || *got[0].StatusCode != 200 || got[0].Error != nil || got[0].DurationMs != 120 {
+		t.Errorf("got[0] unexpected: %+v", got[0])
+	}
+	if got[1].AttemptNumber != 1 || got[1].StatusCode != nil || got[1].Error == nil || *got[1].Error != "dial timeout" || got[1].DurationMs != 5000 {
+		t.Errorf("got[1] unexpected: %+v", got[1])
+	}
+
+	if _, err := s.ListDeliveryAttempts(ctx, other, deliveryID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user (populated): got %v, want ErrNotFound", err)
+	}
+}

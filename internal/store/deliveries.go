@@ -85,6 +85,19 @@ type Attempt struct {
 	DurationMs    int
 }
 
+// DeliveryAttempt is a read-only struct for delivery attempt metadata.
+// Pointers preserve the difference between SQL NULL and zero values.
+type DeliveryAttempt struct {
+	ID            int64
+	DeliveryID    string
+	AttemptNumber int
+	StartedAt     time.Time
+	FinishedAt    time.Time
+	StatusCode    *int
+	Error         *string
+	DurationMs    int
+}
+
 func (s *Store) RecordAttempt(ctx context.Context, a Attempt) error {
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO delivery_attempts (
@@ -303,4 +316,81 @@ func effectiveLimit(l int) int {
 		return 200
 	}
 	return l
+}
+
+// ListDeliveryAttempts returns up to 100 attempts for a delivery owned by userID,
+// newest attempt first. Returns ErrNotFound if the delivery does not exist or
+// does not belong to userID, and an empty non-nil slice if it has no attempts yet.
+func (s *Store) ListDeliveryAttempts(ctx context.Context, userID, deliveryID string) ([]DeliveryAttempt, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT d.id,
+		       a.id,
+		       a.delivery_id::text,
+		       a.attempt_number,
+		       a.started_at,
+		       a.finished_at,
+		       a.status_code,
+		       a.error,
+		       a.duration_ms
+		  FROM deliveries d
+		  LEFT JOIN delivery_attempts a ON a.delivery_id = d.id
+		 WHERE d.id = $1
+		   AND d.user_id = $2
+		 ORDER BY a.attempt_number DESC, a.id DESC
+		 LIMIT 100`, deliveryID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list delivery attempts: %w", err)
+	}
+	defer rows.Close()
+
+	found := false
+	out := make([]DeliveryAttempt, 0)
+	for rows.Next() {
+		var (
+			delivID    string
+			attemptID  pgtype.Int8
+			attDelivID pgtype.Text
+			attNum     pgtype.Int4
+			startedAt  pgtype.Timestamptz
+			finishedAt pgtype.Timestamptz
+			statusCode pgtype.Int4
+			attErr     pgtype.Text
+			durationMs pgtype.Int4
+		)
+		if err := rows.Scan(
+			&delivID, &attemptID, &attDelivID, &attNum,
+			&startedAt, &finishedAt, &statusCode, &attErr, &durationMs,
+		); err != nil {
+			return nil, err
+		}
+		found = true
+		if !attemptID.Valid {
+			continue
+		}
+
+		a := DeliveryAttempt{
+			ID:            attemptID.Int64,
+			DeliveryID:    attDelivID.String,
+			AttemptNumber: int(attNum.Int32),
+			StartedAt:     startedAt.Time,
+			FinishedAt:    finishedAt.Time,
+			DurationMs:    int(durationMs.Int32),
+		}
+		if statusCode.Valid {
+			v := int(statusCode.Int32)
+			a.StatusCode = &v
+		}
+		if attErr.Valid {
+			v := attErr.String
+			a.Error = &v
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, ErrNotFound
+	}
+	return out, nil
 }
