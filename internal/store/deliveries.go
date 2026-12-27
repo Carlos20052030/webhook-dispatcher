@@ -114,7 +114,8 @@ func (s *Store) RecordAttempt(ctx context.Context, a Attempt) error {
 
 func (s *Store) MarkSucceeded(ctx context.Context, deliveryID string) error {
 	_, err := s.pool.Exec(ctx, `
-		UPDATE deliveries SET status = 'succeeded', updated_at = now()
+		UPDATE deliveries
+		   SET status = 'succeeded', next_attempt_at = NULL, updated_at = now()
 		 WHERE id = $1`, deliveryID)
 	return err
 }
@@ -129,7 +130,8 @@ func (s *Store) MarkPendingRetry(ctx context.Context, deliveryID string, nextAtt
 
 func (s *Store) MarkDead(ctx context.Context, deliveryID string) error {
 	_, err := s.pool.Exec(ctx, `
-		UPDATE deliveries SET status = 'dead', updated_at = now()
+		UPDATE deliveries
+		   SET status = 'dead', next_attempt_at = NULL, updated_at = now()
 		 WHERE id = $1`, deliveryID)
 	return err
 }

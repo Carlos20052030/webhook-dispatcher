@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Carlos20052030/webhook-dispatcher/internal/queue"
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
@@ -128,7 +130,7 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 		StartedAt:     startedAt,
 		FinishedAt:    time.Now().UTC(),
 		StatusCode:    res.StatusCode,
-		Err:           errString(res.Err),
+		Err:           attemptError(res),
 		DurationMs:    int(res.Duration.Milliseconds()),
 	}
 	if err := w.Store.RecordAttempt(ctx, attemptRow); err != nil {
@@ -172,11 +174,45 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 	}
 }
 
-func errString(err error) string {
-	if err == nil {
+const maxAttemptSnippetRunes = 240
+
+func attemptError(res DeliveryResult) string {
+	if res.Err != nil {
+		return res.Err.Error()
+	}
+	if Classify(res) == ClassSuccess {
 		return ""
 	}
-	return err.Error()
+	msg := fmt.Sprintf("HTTP %d", res.StatusCode)
+	if snippet := sanitizeSnippet(res.Body, maxAttemptSnippetRunes); snippet != "" {
+		msg += ": " + snippet
+	}
+	return msg
+}
+
+func sanitizeSnippet(s string, maxRunes int) string {
+	s = strings.ToValidUTF8(s, "")
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 func hostname() (string, error) {

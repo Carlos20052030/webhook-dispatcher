@@ -71,25 +71,93 @@ func TestMarkSucceeded(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	user := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const deliveryID = "cccccccc-2222-2222-2222-222222222222"
 	seedDelivery(t, s, user,
 		"aaaaaaaa-0000-0000-0000-000000000011",
-		"cccccccc-2222-2222-2222-222222222222")
+		deliveryID)
 
-	if _, _, err := s.MarkInFlight(ctx, "cccccccc-2222-2222-2222-222222222222"); err != nil {
+	if err := s.MarkPendingRetry(ctx, deliveryID, time.Now().UTC().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkSucceeded(ctx, "cccccccc-2222-2222-2222-222222222222"); err != nil {
+	if _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
 		t.Fatal(err)
 	}
 
-	var status string
+	var beforeNext *time.Time
 	if err := s.pool.QueryRow(ctx,
-		`SELECT status FROM deliveries WHERE id = $1`,
-		"cccccccc-2222-2222-2222-222222222222").Scan(&status); err != nil {
+		`SELECT next_attempt_at FROM deliveries WHERE id = $1`,
+		deliveryID).Scan(&beforeNext); err != nil {
+		t.Fatal(err)
+	}
+	if beforeNext == nil {
+		t.Fatal("expected next_attempt_at to be populated before MarkSucceeded")
+	}
+
+	if err := s.MarkSucceeded(ctx, deliveryID); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		status        string
+		nextAttemptAt *time.Time
+	)
+	if err := s.pool.QueryRow(ctx,
+		`SELECT status, next_attempt_at FROM deliveries WHERE id = $1`,
+		deliveryID).Scan(&status, &nextAttemptAt); err != nil {
 		t.Fatal(err)
 	}
 	if status != "succeeded" {
-		t.Errorf("status: got %q", status)
+		t.Errorf("status: got %q, want %q", status, "succeeded")
+	}
+	if nextAttemptAt != nil {
+		t.Errorf("next_attempt_at: got %v, want nil", *nextAttemptAt)
+	}
+}
+
+func TestMarkDead(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const deliveryID = "cccccccc-5555-5555-5555-555555555555"
+	seedDelivery(t, s, user,
+		"aaaaaaaa-0000-0000-0000-000000000013",
+		deliveryID)
+
+	if err := s.MarkPendingRetry(ctx, deliveryID, time.Now().UTC().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
+		t.Fatal(err)
+	}
+
+	var beforeNext *time.Time
+	if err := s.pool.QueryRow(ctx,
+		`SELECT next_attempt_at FROM deliveries WHERE id = $1`,
+		deliveryID).Scan(&beforeNext); err != nil {
+		t.Fatal(err)
+	}
+	if beforeNext == nil {
+		t.Fatal("expected next_attempt_at to be populated before MarkDead")
+	}
+
+	if err := s.MarkDead(ctx, deliveryID); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		status        string
+		nextAttemptAt *time.Time
+	)
+	if err := s.pool.QueryRow(ctx,
+		`SELECT status, next_attempt_at FROM deliveries WHERE id = $1`,
+		deliveryID).Scan(&status, &nextAttemptAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != "dead" {
+		t.Errorf("status: got %q, want %q", status, "dead")
+	}
+	if nextAttemptAt != nil {
+		t.Errorf("next_attempt_at: got %v, want nil", *nextAttemptAt)
 	}
 }
 
