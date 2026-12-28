@@ -19,7 +19,7 @@ import (
 // *store.Store satisfies it, and so does a hand-written fake.
 type Store interface {
 	GetDeliveryForWork(ctx context.Context, id string) (*store.DeliveryJob, error)
-	MarkInFlight(ctx context.Context, id string) (int, bool, error)
+	MarkInFlight(ctx context.Context, id string) (int, int, bool, error)
 	RecordAttempt(ctx context.Context, a store.Attempt) error
 	MarkSucceeded(ctx context.Context, id string) error
 	MarkPendingRetry(ctx context.Context, id string, next time.Time) error
@@ -93,7 +93,7 @@ func (w *Worker) Run(ctx context.Context) error {
 // error that stops the worker. Leaving it pending makes XAUTOCLAIM
 // pick it up later.
 func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
-	attempt, ok, err := w.Store.MarkInFlight(ctx, msg.DeliveryID)
+	attemptNumber, cycleAttempt, ok, err := w.Store.MarkInFlight(ctx, msg.DeliveryID)
 	if err != nil {
 		slog.Error("mark in_flight failed", "delivery_id", msg.DeliveryID, "err", err)
 		return // leave pending; XAUTOCLAIM will retry
@@ -126,7 +126,7 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 	startedAt := time.Now().Add(-res.Duration)
 	attemptRow := store.Attempt{
 		DeliveryID:    job.DeliveryID,
-		AttemptNumber: attempt,
+		AttemptNumber: attemptNumber,
 		StartedAt:     startedAt,
 		FinishedAt:    time.Now().UTC(),
 		StatusCode:    res.StatusCode,
@@ -154,7 +154,7 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 			slog.Error("update endpoint last delivery status failed", "delivery_id", job.DeliveryID, "err", err)
 		}
 	case ClassTransient:
-		if attempt >= w.MaxAttempts {
+		if cycleAttempt >= w.MaxAttempts {
 			if err := w.Store.MarkDead(ctx, job.DeliveryID); err != nil {
 				slog.Error("mark dead (max attempts) failed", "delivery_id", job.DeliveryID, "err", err)
 			}
@@ -162,7 +162,7 @@ func (w *Worker) handle(ctx context.Context, msg *queue.Message) {
 				slog.Error("update endpoint last delivery status failed", "delivery_id", job.DeliveryID, "err", err)
 			}
 		} else {
-			next := time.Now().UTC().Add(Backoff(w.RetryBase, w.RetryCap, attempt))
+			next := time.Now().UTC().Add(Backoff(w.RetryBase, w.RetryCap, cycleAttempt))
 			if err := w.Store.MarkPendingRetry(ctx, job.DeliveryID, next); err != nil {
 				slog.Error("mark retry failed", "delivery_id", job.DeliveryID, "err", err)
 			}

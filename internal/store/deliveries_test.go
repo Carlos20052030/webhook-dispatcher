@@ -49,21 +49,96 @@ func TestMarkInFlight_OnlyFromPendingOrQueued(t *testing.T) {
 		"aaaaaaaa-0000-0000-0000-000000000010",
 		"cccccccc-1111-1111-1111-111111111111")
 
-	n, ok, err := s.MarkInFlight(ctx, "cccccccc-1111-1111-1111-111111111111")
+	n, cycle, ok, err := s.MarkInFlight(ctx, "cccccccc-1111-1111-1111-111111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ok || n != 1 {
-		t.Fatalf("first claim: ok=%v attempts=%d", ok, n)
+	if !ok || n != 1 || cycle != 1 {
+		t.Fatalf("first claim: ok=%v attempts=%d cycle=%d", ok, n, cycle)
 	}
 
 	// Second call must not claim it again.
-	_, ok, err = s.MarkInFlight(ctx, "cccccccc-1111-1111-1111-111111111111")
+	_, _, ok, err = s.MarkInFlight(ctx, "cccccccc-1111-1111-1111-111111111111")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ok {
 		t.Fatalf("second claim should fail: already in_flight")
+	}
+}
+
+func TestResetForResend_PreservesAttemptsAndResetsCycleAttempts(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	user := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	other := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	const deliveryID = "cccccccc-6666-6666-6666-666666666666"
+
+	seedDelivery(t, s, user, "aaaaaaaa-0000-0000-0000-000000000066", deliveryID)
+
+	// Simulate an exhausted dead delivery (10 cumulative attempts, 10 in cycle).
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE deliveries SET status = 'dead', attempts = 10, cycle_attempts = 10, next_attempt_at = NULL WHERE id = $1`,
+		deliveryID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Isolation: other user must receive ErrNotFound.
+	if _, err := s.ResetForResend(ctx, other, deliveryID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user resend: got %v, want ErrNotFound", err)
+	}
+
+	// Owner resend resets status and cycle_attempts while preserving cumulative attempts.
+	d, err := s.ResetForResend(ctx, user, deliveryID)
+	if err != nil {
+		t.Fatalf("ResetForResend: %v", err)
+	}
+	if d.Status != "pending" {
+		t.Errorf("status: got %q, want %q", d.Status, "pending")
+	}
+	if d.Attempts != 10 {
+		t.Errorf("attempts: got %d, want 10", d.Attempts)
+	}
+	if d.NextAttemptAt == nil {
+		t.Errorf("next_attempt_at: expected non-nil after reset")
+	}
+
+	var attempts, cycleAttempts int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT attempts, cycle_attempts FROM deliveries WHERE id = $1`,
+		deliveryID,
+	).Scan(&attempts, &cycleAttempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 10 || cycleAttempts != 0 {
+		t.Fatalf("after reset: attempts=%d cycle_attempts=%d, want 10 and 0", attempts, cycleAttempts)
+	}
+
+	// Resending while pending must return ErrConflict.
+	if _, err := s.ResetForResend(ctx, user, deliveryID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("resend pending: got %v, want ErrConflict", err)
+	}
+
+	// Next MarkInFlight increments cumulative attempts to 11 and cycle_attempts to 1.
+	n, cycle, ok, err := s.MarkInFlight(ctx, deliveryID)
+	if err != nil {
+		t.Fatalf("MarkInFlight after resend: %v", err)
+	}
+	if !ok || n != 11 || cycle != 1 {
+		t.Fatalf("MarkInFlight after resend: ok=%v attempts=%d cycle=%d, want true, 11, 1", ok, n, cycle)
+	}
+
+	// Second attempt in the same resend cycle increments both to 12 and 2.
+	if err := s.MarkPendingRetry(ctx, deliveryID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	n, cycle, ok, err = s.MarkInFlight(ctx, deliveryID)
+	if err != nil {
+		t.Fatalf("second MarkInFlight after resend: %v", err)
+	}
+	if !ok || n != 12 || cycle != 2 {
+		t.Fatalf("second MarkInFlight after resend: ok=%v attempts=%d cycle=%d, want true, 12, 2", ok, n, cycle)
 	}
 }
 
@@ -79,7 +154,7 @@ func TestMarkSucceeded(t *testing.T) {
 	if err := s.MarkPendingRetry(ctx, deliveryID, time.Now().UTC().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
+	if _, _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -126,7 +201,7 @@ func TestMarkDead(t *testing.T) {
 	if err := s.MarkPendingRetry(ctx, deliveryID, time.Now().UTC().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
+	if _, _, _, err := s.MarkInFlight(ctx, deliveryID); err != nil {
 		t.Fatal(err)
 	}
 

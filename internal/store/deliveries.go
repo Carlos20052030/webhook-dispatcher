@@ -52,26 +52,28 @@ func (s *Store) GetDeliveryForWork(ctx context.Context, deliveryID string) (*Del
 }
 
 // MarkInFlight atomically transitions pending|queued -> in_flight and
-// returns the new attempt number. Returns (0, false, nil) when the row
-// is not in a claimable state (duplicate message, terminal status, or
-// already claimed by another worker). The caller must XACK and skip.
-func (s *Store) MarkInFlight(ctx context.Context, deliveryID string) (int, bool, error) {
-	var attempts int
+// returns the new cumulative attempt number and current cycle attempt count.
+// Returns (0, 0, false, nil) when the row is not in a claimable state
+// (duplicate message, terminal status, or already claimed by another worker).
+// The caller must XACK and skip.
+func (s *Store) MarkInFlight(ctx context.Context, deliveryID string) (int, int, bool, error) {
+	var attempts, cycleAttempts int
 	err := s.pool.QueryRow(ctx, `
 		UPDATE deliveries
 		   SET status = 'in_flight',
 		       attempts = attempts + 1,
+		       cycle_attempts = cycle_attempts + 1,
 		       updated_at = now()
 		 WHERE id = $1
 		   AND status IN ('pending', 'queued')
-		 RETURNING attempts`, deliveryID).Scan(&attempts)
+		 RETURNING attempts, cycle_attempts`, deliveryID).Scan(&attempts, &cycleAttempts)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("mark in_flight: %w", err)
+		return 0, 0, false, fmt.Errorf("mark in_flight: %w", err)
 	}
-	return attempts, true, nil
+	return attempts, cycleAttempts, true, nil
 }
 
 // Attempt records one delivery attempt.
@@ -137,15 +139,18 @@ func (s *Store) MarkDead(ctx context.Context, deliveryID string) error {
 }
 
 // ResetForResend atomically resets a delivery to 'pending' status if its
-// current status is 'dead' or 'succeeded'. Returns ErrNotFound when the
-// delivery does not exist or does not belong to the user, and ErrConflict
-// when the status is pending/queued/in_flight (i.e. cannot be reset).
+// current status is 'dead' or 'succeeded'. It preserves the cumulative
+// attempts counter for audit history and resets cycle_attempts to 0 for a
+// fresh retry cycle. Returns ErrNotFound when the delivery does not exist or
+// does not belong to the user, and ErrConflict when the status is
+// pending/queued/in_flight (i.e. cannot be reset).
 func (s *Store) ResetForResend(ctx context.Context, userID, deliveryID string) (*Delivery, error) {
 	// Attempt to atomically reset the delivery to 'pending' if its status is 'dead' or 'succeeded'
 	var d Delivery
 	err := s.pool.QueryRow(ctx, `
 		UPDATE deliveries
 		   SET status = 'pending',
+			   cycle_attempts = 0,
 			   next_attempt_at = now(),
 			   updated_at = now()
 		 WHERE id = $1

@@ -2,9 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"testing"
 
+	"github.com/Carlos20052030/webhook-dispatcher/migrations"
+	"github.com/golang-migrate/migrate/v4"
+	"github.com/golang-migrate/migrate/v4/database/postgres"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -91,6 +96,111 @@ func TestMigrate_AppliesAndIsIdempotent(t *testing.T) {
 		}
 		if !exists {
 			t.Errorf("table %s missing after Migrate", tbl)
+		}
+	}
+
+	var version int
+	var dirty bool
+	if err := pool.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
+		t.Fatalf("read schema_migrations version: %v", err)
+	}
+	if version != 3 || dirty {
+		t.Errorf("schema_migrations: got version=%d dirty=%v, want version=3 dirty=false", version, dirty)
+	}
+
+	var hasCycleAttempts bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'public'
+			  AND table_name = 'deliveries'
+			  AND column_name = 'cycle_attempts'
+		)`).Scan(&hasCycleAttempts); err != nil {
+		t.Fatalf("check cycle_attempts column: %v", err)
+	}
+	if !hasCycleAttempts {
+		t.Errorf("deliveries.cycle_attempts column missing after Migrate")
+	}
+}
+
+func TestMigrate_003BackfillsCycleAttempts(t *testing.T) {
+	pool := openTestPool(t)
+	resetSchema(t, pool)
+	ctx := context.Background()
+
+	// Apply migrations up to version 2 (before 003_cycle_attempts).
+	db, err := sql.Open("pgx", pool.Config().ConnString())
+	if err != nil {
+		t.Fatalf("open sql.DB: %v", err)
+	}
+	defer db.Close()
+
+	src, err := iofs.New(migrations.FS, ".")
+	if err != nil {
+		t.Fatalf("iofs: %v", err)
+	}
+	driver, err := postgres.WithInstance(db, &postgres.Config{})
+	if err != nil {
+		t.Fatalf("postgres driver: %v", err)
+	}
+	m, err := migrate.NewWithInstance("iofs", src, "postgres", driver)
+	if err != nil {
+		t.Fatalf("migrate instance: %v", err)
+	}
+	if err := m.Migrate(2); err != nil {
+		t.Fatalf("migrate to v2: %v", err)
+	}
+	_, _ = m.Close()
+
+	const (
+		userID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		epID   = "11111111-1111-1111-1111-111111111111"
+	)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO endpoints (id, user_id, url, secret, active)
+		VALUES ($1, $2, 'https://example.com/hook', 'secret', true)`,
+		epID, userID,
+	); err != nil {
+		t.Fatalf("seed endpoint: %v", err)
+	}
+
+	rows := []struct {
+		id       string
+		status   string
+		attempts int
+		wantCyc  int
+	}{
+		{"cccccccc-0000-0000-0000-000000000001", "pending", 3, 3},
+		{"cccccccc-0000-0000-0000-000000000002", "queued", 4, 4},
+		{"cccccccc-0000-0000-0000-000000000003", "in_flight", 5, 5},
+		{"cccccccc-0000-0000-0000-000000000004", "succeeded", 2, 0},
+		{"cccccccc-0000-0000-0000-000000000005", "dead", 10, 0},
+	}
+	for _, r := range rows {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO deliveries (id, event_id, endpoint_id, user_id, event_type, payload, status, attempts)
+			VALUES ($1, $1, $2, $3, 'bookmark.created', '{}'::jsonb, $4, $5)`,
+			r.id, epID, userID, r.status, r.attempts,
+		); err != nil {
+			t.Fatalf("seed delivery %s: %v", r.status, err)
+		}
+	}
+
+	// Run Migrate to apply version 3 and verify backfill.
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate to latest: %v", err)
+	}
+
+	for _, r := range rows {
+		var gotAttempts, gotCycle int
+		if err := pool.QueryRow(ctx,
+			`SELECT attempts, cycle_attempts FROM deliveries WHERE id = $1`, r.id,
+		).Scan(&gotAttempts, &gotCycle); err != nil {
+			t.Fatalf("query %s: %v", r.status, err)
+		}
+		if gotAttempts != r.attempts || gotCycle != r.wantCyc {
+			t.Errorf("status=%s: got attempts=%d cycle_attempts=%d, want %d and %d",
+				r.status, gotAttempts, gotCycle, r.attempts, r.wantCyc)
 		}
 	}
 }

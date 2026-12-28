@@ -17,18 +17,25 @@ import (
 	"github.com/Carlos20052030/webhook-dispatcher/internal/store"
 )
 
+type retryRecord struct {
+	next time.Time
+	at   time.Time
+}
+
 // fakeStore records calls and returns canned responses.
 type fakeStore struct {
 	job          *store.DeliveryJob
 	attempts     []store.Attempt
+	retries      []retryRecord
 	inFlight     int
 	succeeded    int
 	pendingRetry int
 	dead         int
 
-	markInFlightOK bool
-	markInFlightN  int
-	getErr         error
+	markInFlightOK    bool
+	markInFlightN     int
+	markInFlightCycle int
+	getErr            error
 }
 
 func (f *fakeStore) GetDeliveryForWork(_ context.Context, _ string) (*store.DeliveryJob, error) {
@@ -38,12 +45,16 @@ func (f *fakeStore) GetDeliveryForWork(_ context.Context, _ string) (*store.Deli
 	return f.job, nil
 }
 
-func (f *fakeStore) MarkInFlight(_ context.Context, _ string) (int, bool, error) {
+func (f *fakeStore) MarkInFlight(_ context.Context, _ string) (int, int, bool, error) {
 	if !f.markInFlightOK {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	f.inFlight++
-	return f.markInFlightN, true, nil
+	cycle := f.markInFlightCycle
+	if cycle == 0 {
+		cycle = f.markInFlightN
+	}
+	return f.markInFlightN, cycle, true, nil
 }
 
 func (f *fakeStore) RecordAttempt(_ context.Context, a store.Attempt) error {
@@ -56,8 +67,9 @@ func (f *fakeStore) MarkSucceeded(_ context.Context, _ string) error {
 	return nil
 }
 
-func (f *fakeStore) MarkPendingRetry(_ context.Context, _ string, _ time.Time) error {
+func (f *fakeStore) MarkPendingRetry(_ context.Context, _ string, next time.Time) error {
 	f.pendingRetry++
+	f.retries = append(f.retries, retryRecord{next: next, at: time.Now().UTC()})
 	return nil
 }
 
@@ -70,36 +82,222 @@ func (f *fakeStore) UpdateEndpointLastDeliveryStatus(_ context.Context, _, _ str
 	return nil
 }
 
-// fakeQueue is only used indirectly; the real queue.Client is required
-// because the worker calls EnsureGroup/Consume/Ack. For unit tests we
-// only exercise handle() directly, so we can pass nil and stub out
-// nothing — handle() calls Queue.Ack, which we must satisfy.
-//
-// To keep the test small we implement a minimal queue shim by using
-// the real Client against a real Redis in the integration test and
-// skip the queue for unit tests. Simplest: test handle() via a fake
-// Store and a mock HTTP target, and skip the Ack assertion by using
-// nil Redis client — but Queue.Ack would panic. Instead we test the
-// state-machine logic through helper functions below, not through
-// handle().
+func newTestWorker(t *testing.T, fs *fakeStore, allowPrivate bool) *Worker {
+	t.Helper()
+	rdb := redis.NewClient(&redis.Options{
+		Addr:       "127.0.0.1:0",
+		MaxRetries: -1,
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("mock ack disabled")
+		},
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
 
-func TestMaxAttemptsEdge(t *testing.T) {
-	// Sanity check for the "attempt >= MaxAttempts" boundary.
-	const max = 10
-	cases := []struct {
-		attempt int
-		want    bool
-	}{
-		{9, false},
-		{10, true},
-		{11, true},
+	c := NewClient()
+	c.AllowPrivateIPs = allowPrivate
+	return &Worker{
+		Store:       fs,
+		Queue:       queue.New(rdb),
+		Client:      c,
+		Stream:      queue.DefaultStream,
+		Group:       queue.DefaultGroup,
+		ID:          "test-worker",
+		MaxAttempts: 3,
+		RetryBase:   time.Second,
+		RetryCap:    time.Minute,
 	}
-	for _, tc := range cases {
-		got := tc.attempt >= max
-		if got != tc.want {
-			t.Errorf("attempt %d: got %v, want %v", tc.attempt, got, tc.want)
+}
+
+func TestHandle_RetryBudgetAndClassification(t *testing.T) {
+	t.Run("transient 500 below MaxAttempts schedules retry with cycle backoff", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		fs := &fakeStore{
+			markInFlightOK:    true,
+			markInFlightN:     10,
+			markInFlightCycle: 2,
+			job: &store.DeliveryJob{
+				DeliveryID: "d-retry-cycle",
+				EndpointID: "ep-1",
+				EventType:  "test.event",
+				Payload:    []byte(`{}`),
+				Secret:     "secret",
+				TargetURL:  srv.URL,
+			},
 		}
-	}
+		w := newTestWorker(t, fs, true)
+		w.MaxAttempts = 3
+		w.RetryBase = 50 * time.Millisecond
+		w.RetryCap = time.Hour
+
+		// Run multiple iterations so using cumulative attempt (2^9 * 50ms = 25.6s)
+		// instead of cycleAttempt (2^1 * 50ms = 100ms) would deterministically fail.
+		const runs = 5
+		maxCycleBackoff := 2 * w.RetryBase
+		for i := 0; i < runs; i++ {
+			before := time.Now().UTC()
+			w.handle(context.Background(), &queue.Message{StreamID: "1-0", DeliveryID: "d-retry-cycle"})
+
+			if len(fs.retries) != i+1 {
+				t.Fatalf("run %d: expected retry to be scheduled, got dead=%d pendingRetry=%d", i, fs.dead, fs.pendingRetry)
+			}
+			rec := fs.retries[i]
+			if rec.next.Before(before) || rec.next.After(rec.at.Add(maxCycleBackoff)) {
+				t.Fatalf("run %d: nextAttemptAt=%v outside [%v, %v] (cycleAttempt=2 backoff)",
+					i, rec.next, before, rec.at.Add(maxCycleBackoff))
+			}
+		}
+
+		if fs.pendingRetry != runs {
+			t.Errorf("pendingRetry: got %d, want %d", fs.pendingRetry, runs)
+		}
+		if fs.dead != 0 {
+			t.Errorf("dead: got %d, want 0", fs.dead)
+		}
+		if len(fs.attempts) != runs || fs.attempts[0].AttemptNumber != 10 {
+			t.Errorf("attempts recorded: got %+v, want %d rows with AttemptNumber=10", fs.attempts, runs)
+		}
+	})
+
+	t.Run("transient 500 at or above MaxAttempts marks dead", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		for _, tc := range []struct {
+			name          string
+			attemptNumber int
+			cycleAttempt  int
+		}{
+			{name: "initial cycle exhausted", attemptNumber: 3, cycleAttempt: 3},
+			{name: "resend cycle exhausted", attemptNumber: 13, cycleAttempt: 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fs := &fakeStore{
+					markInFlightOK:    true,
+					markInFlightN:     tc.attemptNumber,
+					markInFlightCycle: tc.cycleAttempt,
+					job: &store.DeliveryJob{
+						DeliveryID: "d-dead-max",
+						EndpointID: "ep-1",
+						EventType:  "test.event",
+						Payload:    []byte(`{}`),
+						Secret:     "secret",
+						TargetURL:  srv.URL,
+					},
+				}
+				w := newTestWorker(t, fs, true)
+				w.MaxAttempts = 3
+				w.handle(context.Background(), &queue.Message{StreamID: "1-0", DeliveryID: "d-dead-max"})
+
+				if fs.dead != 1 {
+					t.Errorf("dead: got %d, want 1", fs.dead)
+				}
+				if fs.pendingRetry != 0 {
+					t.Errorf("pendingRetry: got %d, want 0", fs.pendingRetry)
+				}
+				if len(fs.attempts) != 1 || fs.attempts[0].AttemptNumber != tc.attemptNumber {
+					t.Errorf("attempts recorded: got %+v, want AttemptNumber=%d", fs.attempts, tc.attemptNumber)
+				}
+			})
+		}
+	})
+
+	t.Run("resend with high cumulative history retries on 500 with cycle 1 backoff", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		fs := &fakeStore{
+			markInFlightOK:    true,
+			markInFlightN:     11,
+			markInFlightCycle: 1,
+			job: &store.DeliveryJob{
+				DeliveryID: "d-resend-11",
+				EndpointID: "ep-1",
+				EventType:  "test.event",
+				Payload:    []byte(`{}`),
+				Secret:     "secret",
+				TargetURL:  srv.URL,
+			},
+		}
+		w := newTestWorker(t, fs, true)
+		w.MaxAttempts = 10
+		w.RetryBase = 50 * time.Millisecond
+		w.RetryCap = time.Hour
+
+		const runs = 5
+		for i := 0; i < runs; i++ {
+			before := time.Now().UTC()
+			w.handle(context.Background(), &queue.Message{StreamID: "1-0", DeliveryID: "d-resend-11"})
+
+			if len(fs.retries) != i+1 {
+				t.Fatalf("run %d: expected retry to be scheduled, got dead=%d pendingRetry=%d", i, fs.dead, fs.pendingRetry)
+			}
+			rec := fs.retries[i]
+			if rec.next.Before(before) || rec.next.After(rec.at.Add(w.RetryBase)) {
+				t.Fatalf("run %d: nextAttemptAt=%v outside [%v, %v] (cycleAttempt=1 backoff)",
+					i, rec.next, before, rec.at.Add(w.RetryBase))
+			}
+		}
+
+		if fs.dead != 0 {
+			t.Errorf("dead: got %d, want 0", fs.dead)
+		}
+		if fs.pendingRetry != runs {
+			t.Errorf("pendingRetry: got %d, want %d", fs.pendingRetry, runs)
+		}
+		if len(fs.attempts) != runs {
+			t.Fatalf("attempts recorded: got %d, want %d", len(fs.attempts), runs)
+		}
+		for i, a := range fs.attempts {
+			if a.AttemptNumber != 11 {
+				t.Errorf("attempt[%d].AttemptNumber: got %d, want 11", i, a.AttemptNumber)
+			}
+		}
+	})
+
+	t.Run("permanent 400 on cycle 1 marks dead immediately", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		fs := &fakeStore{
+			markInFlightOK:    true,
+			markInFlightN:     1,
+			markInFlightCycle: 1,
+			job: &store.DeliveryJob{
+				DeliveryID: "d-perm-400",
+				EndpointID: "ep-1",
+				EventType:  "test.event",
+				Payload:    []byte(`{}`),
+				Secret:     "secret",
+				TargetURL:  srv.URL,
+			},
+		}
+		w := newTestWorker(t, fs, true)
+		w.MaxAttempts = 10
+		w.handle(context.Background(), &queue.Message{StreamID: "1-0", DeliveryID: "d-perm-400"})
+
+		if fs.dead != 1 {
+			t.Errorf("dead: got %d, want 1", fs.dead)
+		}
+		if fs.pendingRetry != 0 {
+			t.Errorf("pendingRetry: got %d, want 0", fs.pendingRetry)
+		}
+		if fs.succeeded != 0 {
+			t.Errorf("succeeded: got %d, want 0", fs.succeeded)
+		}
+		if len(fs.attempts) != 1 || fs.attempts[0].AttemptNumber != 1 || fs.attempts[0].StatusCode != 400 {
+			t.Errorf("attempts recorded: got %+v, want 1 attempt with number=1 status=400", fs.attempts)
+		}
+	})
 }
 
 func TestAttemptError(t *testing.T) {
@@ -196,32 +394,6 @@ func TestAttemptError(t *testing.T) {
 }
 
 func TestHandle_RecordsAttemptErr(t *testing.T) {
-	newTestWorker := func(t *testing.T, fs *fakeStore, allowPrivate bool) *Worker {
-		t.Helper()
-		rdb := redis.NewClient(&redis.Options{
-			Addr:       "127.0.0.1:0",
-			MaxRetries: -1,
-			Dialer: func(context.Context, string, string) (net.Conn, error) {
-				return nil, errors.New("mock ack disabled")
-			},
-		})
-		t.Cleanup(func() { _ = rdb.Close() })
-
-		c := NewClient()
-		c.AllowPrivateIPs = allowPrivate
-		return &Worker{
-			Store:       fs,
-			Queue:       queue.New(rdb),
-			Client:      c,
-			Stream:      queue.DefaultStream,
-			Group:       queue.DefaultGroup,
-			ID:          "test-worker",
-			MaxAttempts: 3,
-			RetryBase:   time.Second,
-			RetryCap:    time.Minute,
-		}
-	}
-
 	t.Run("http 200 records empty attempt err", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
