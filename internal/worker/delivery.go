@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Carlos20052030/webhook-dispatcher/internal/ssrf"
@@ -68,6 +69,15 @@ type Client struct {
 	// CustomDialer allows injecting a custom dialer for testing.
 	// If nil, a secure dialer with SSRF protection is used.
 	CustomDialer func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	transportOnce sync.Once
+	transport     *http.Transport
+}
+
+const defaultClientTimeout = 10 * time.Second
+
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // NewClient creates a new Client with SSRF protection enabled.
@@ -76,12 +86,10 @@ func NewClient() *Client {
 	return &Client{
 		HTTP: &http.Client{
 			// Never follow redirects. 3xx becomes a failure.
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-			Timeout: 10 * time.Second,
+			CheckRedirect: noRedirect,
+			Timeout:       defaultClientTimeout,
 		},
-		Timeout: 10 * time.Second,
+		Timeout: defaultClientTimeout,
 	}
 }
 
@@ -131,20 +139,33 @@ func (c *Client) secureDialer() func(ctx context.Context, network, addr string) 
 // getHTTPClient returns an http.Client configured with SSRF protection.
 // If CustomDialer is set (for testing), it uses that instead.
 func (c *Client) getHTTPClient() *http.Client {
-	client := *c.HTTP // copy
-
-	if c.CustomDialer != nil {
-		// Test mode: use custom dialer (e.g., httptest server dialer)
+	c.transportOnce.Do(func() {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.DialContext = c.CustomDialer
-		client.Transport = transport
-		return &client
-	}
+		if c.CustomDialer != nil {
+			// Test mode: use custom dialer (e.g., httptest server dialer)
+			transport.DialContext = c.CustomDialer
+		} else {
+			// Production mode: use secure dialer with SSRF protection
+			transport.DialContext = c.secureDialer()
+		}
+		c.transport = transport
+	})
 
-	// Production mode: use secure dialer with SSRF protection
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = c.secureDialer()
-	client.Transport = transport
+	var client http.Client
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = noRedirect
+	}
+	if client.Timeout == 0 {
+		if c.Timeout > 0 {
+			client.Timeout = c.Timeout
+		} else {
+			client.Timeout = defaultClientTimeout
+		}
+	}
+	client.Transport = c.transport
 	return &client
 }
 
